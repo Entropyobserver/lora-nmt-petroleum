@@ -11,7 +11,7 @@ from pathlib import Path
 project_root = Path(
     os.environ.get(
         "PROJECT_ROOT",
-        "/gorilla/proj/uppmax2026-1-123/uppmax2026-1-123/private/yaxj1/mt_oil_no",
+        Path(__file__).resolve().parents[2],
     )
 )
 sys.path.insert(0, str(project_root))

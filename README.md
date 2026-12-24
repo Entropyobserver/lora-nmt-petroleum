@@ -120,6 +120,10 @@ generation:
 
 Run from the repository root.
 
+For CI checks and manual delivery to an isolated UPPMAX Pelle directory,
+see the [Pelle release guide](ci/README.md). Create the `logs` directory
+before submitting a job with `sbatch`.
+
 ### A. Data Scaling
 
 Single-process run:
