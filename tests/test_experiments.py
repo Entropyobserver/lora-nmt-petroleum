@@ -78,6 +78,49 @@ class ExperimentTests(unittest.TestCase):
         self.assertFalse(options.load_best_model_at_end)
         self.assertFalse(settings["save_final_model"])
 
+    def test_offline_snapshot_keeps_weights_and_tokenizer_together(self):
+        from scripts.model.base_trainer import cached_snapshot
+
+        # Step 1: A partial main revision cannot borrow weights from a different one.
+        repo = "facebook/nllb-200-distilled-600M"
+        model = self.out / "hub/models--facebook--nllb-200-distilled-600M"
+        (model / "refs").mkdir(parents=True)
+        (model / "refs/main").write_text("new")
+        old, new = model / "snapshots/old", model / "snapshots/new"
+        old.mkdir(parents=True)
+        new.mkdir()
+        for name in ("config.json", "tokenizer_config.json", "tokenizer.json"):
+            (old / name).write_text("{}")
+        (new / "model.safetensors").write_text("weights")
+        with self.assertRaises(FileNotFoundError):
+            cached_snapshot(repo, self.out)
+
+        # Step 2: Every shard must exist, then prefer main when it becomes complete.
+        index = {"weight_map": {"a": "shard1.bin", "b": "shard2.bin"}}
+        (old / "pytorch_model.bin.index.json").write_text(json.dumps(index))
+        (old / "shard1.bin").write_text("one")
+        (old / "shard2.bin").touch()
+        with self.assertRaises(FileNotFoundError):
+            cached_snapshot(repo, self.out)
+        (old / "shard2.bin").write_text("two")
+        self.assertEqual(cached_snapshot(repo, self.out), old)
+        for name in ("config.json", "tokenizer_config.json", "tokenizer.json"):
+            (new / name).write_text("{}")
+        self.assertEqual(cached_snapshot(repo, self.out), new)
+
+    def test_offline_opus_requires_both_sentencepiece_files(self):
+        from scripts.model.base_trainer import cached_snapshot
+
+        repo = registry.read_config()["opus"]["pretrained"]
+        folder = self.out / "models--Helsinki-NLP--opus-mt-en-gmq/snapshots/one"
+        folder.mkdir(parents=True)
+        for name in ("config.json", "vocab.json", "source.spm", "pytorch_model.bin"):
+            (folder / name).write_text("data")
+        with self.assertRaises(FileNotFoundError):
+            cached_snapshot(repo, self.out)
+        (folder / "target.spm").write_text("data")
+        self.assertEqual(cached_snapshot(repo, self.out), folder)
+
     def test_peft_schedule_is_separate_from_lora(self):
         cfg = registry.read_config()
         job = registry.diagnostic_jobs([42])[0]

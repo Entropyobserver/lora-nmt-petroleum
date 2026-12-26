@@ -75,24 +75,35 @@ set -eu
 umask 077
 cd {BASE}
 command -v sbatch >/dev/null
-test -x conda_envs/mt_old_clone/bin/python
+test -x conda_envs/mt26/bin/python || {{ echo "Missing conda_envs/mt26" >&2; exit 1; }}
 test -r ~/miniconda3/etc/profile.d/conda.sh
 if [ "{study}" = peft ]; then
-    for file in equinor/equinor_full/test.jsonl term/npd_glossary_cleaned.json; do
-        test -r "nmt-data/$file" && test -s "nmt-data/$file" || {{
-            echo "Missing private input: $PWD/nmt-data/$file" >&2
-            exit 1
-        }}
+    # Step 1: Use a complete pair from one location. Never mix corpus versions.
+    external=equinor/equinor_full/test.jsonl
+    glossary=term/npd_glossary_cleaned.json
+    private_data=
+    for root in "$PWD/nmt-data" "$PWD/mt_oil_no_peft/data"; do
+        for file in "$root/$external" "$root/$glossary"; do
+            test -f "$file" && test -r "$file" && test -s "$file" || continue 2
+        done
+        private_data="$root"
+        break
     done
+    if [ -z "$private_data" ]; then
+        echo "Need $external and $glossary together under nmt-data or mt_oil_no_peft/data" >&2
+        exit 1
+    fi
 fi
+# Step 2: Create links only inside the new release, leaving both inputs untouched.
 mkdir -p nmt-releases
 release=$(mktemp -d "$PWD/nmt-releases/{sha[:12]}.XXXXXXXX")
 cd "$release"
 tar -xzf -
 if [ "{study}" = peft ]; then
     mkdir -p data/equinor/equinor_full data/term
-    ln -s "{BASE}/nmt-data/equinor/equinor_full/test.jsonl" data/equinor/equinor_full/test.jsonl
-    ln -s "{BASE}/nmt-data/term/npd_glossary_cleaned.json" data/term/npd_glossary_cleaned.json
+    ln -s "$private_data/$external" "data/$external"
+    ln -s "$private_data/$glossary" "data/$glossary"
+    echo "PEFT private inputs: $private_data"
 fi
 mkdir logs
 printf '%s\\n' {sha} > REVISION

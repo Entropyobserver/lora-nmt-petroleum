@@ -13,6 +13,7 @@ outside the training timer in LoRA Experiments 5-6 and the PEFT study.
 """
 
 import gc
+import json
 import os
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -37,6 +38,51 @@ from scripts.runtime_cost import elapsed, finish_cost, log_cost, start_cost
 
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
+
+def cached_snapshot(repo: str, cache: Path) -> Path:
+    """Find one usable local revision, never combining files from different snapshots."""
+    # Step 1: Check the files required by each tokenizer and the model weights.
+    def present(path):
+        return path.is_file() and path.stat().st_size > 0
+
+    def complete(folder):
+        if not present(folder / "config.json"):
+            return False
+        if repo.startswith("Helsinki-NLP/"):
+            files = ("source.spm", "target.spm", "vocab.json")
+        elif repo.startswith("facebook/m2m100"):
+            files = ("sentencepiece.bpe.model", "vocab.json")
+        else:
+            files = ("tokenizer_config.json",)
+            if not any(present(folder / name) for name in ("tokenizer.json", "sentencepiece.bpe.model")):
+                return False
+        if not all(present(folder / name) for name in files):
+            return False
+        for weight in ("model.safetensors", "pytorch_model.bin"):
+            if present(folder / weight):
+                return True
+            index = folder / f"{weight}.index.json"
+            if present(index):
+                shards = set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values())
+                return bool(shards) and all(present(folder / shard) for shard in shards)
+        return False
+
+    # Step 2: Prefer the active revision in either cache. Reject ambiguous fallbacks.
+    candidates = {}
+    for root in (cache, cache / "hub"):
+        model = root / ("models--" + repo.replace("/", "--"))
+        ref = model / "refs/main"
+        revision = ref.read_text(encoding="utf-8").strip() if present(ref) else None
+        for folder in (model / "snapshots").glob("*"):
+            if complete(folder):
+                if folder.name == revision:
+                    return folder
+                candidates.setdefault(folder.name, folder)
+    if len(candidates) != 1:
+        raise FileNotFoundError(f"{repo}: no usable main revision, found {len(candidates)} complete "
+                                f"alternatives in {cache} and {cache / 'hub'}")
+    return next(iter(candidates.values()))
 
 
 def training_defaults(cfg: dict, run_dir: Path, seed: int) -> dict:
@@ -80,7 +126,12 @@ class BaseTrainer(ABC):
     @classmethod
     def from_config(cls, cfg: dict):
         model = cfg["model"]
-        return cls(model_name=model["pretrained"], src_lang=model["src_lang"], tgt_lang=model["tgt_lang"])
+        name = model["pretrained"]
+        cache = os.getenv("MT_OIL_MODEL_CACHE")
+        if cache and not Path(name).is_dir():
+            name = str(cached_snapshot(name, Path(cache)))
+            print(f"Offline checkpoint: {name}")
+        return cls(model_name=name, src_lang=model["src_lang"], tgt_lang=model["tgt_lang"])
 
     def __init__(self, model_name: str, src_lang: str, tgt_lang: str):
         self.model_name = model_name

@@ -1,4 +1,6 @@
 """CPU checks for an unpacked Pelle release. No model downloads."""
+import argparse
+import importlib.metadata
 import json
 import os
 import re
@@ -16,7 +18,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from experiments.peft.peft_config import ALL_METHODS, diagnostic_jobs, read_config
+from experiments.peft.peft_config import ALL_METHODS, BACKBONES, diagnostic_jobs, read_config
 
 EXPERIMENTS = ROOT / "experiments"
 SCRIPTS = EXPERIMENTS / "lora"
@@ -119,7 +121,121 @@ def check_summaries(tmp):
             assert json.loads((output / "best_config.json").read_text())["r"] == 16
 
 
+def check_dependencies(study, comet):
+    """Compare installed training packages with the shared mt26 pins, including CPU/CUDA builds."""
+    spec = yaml.safe_load((ROOT / "Environment.yml").read_text(encoding="utf-8"))
+    assert spec["name"] == "mt26", "The launchers require the mt26 environment"
+    packages = next(item["pip"] for item in spec["dependencies"] if isinstance(item, dict))
+    pins = dict(item.split("==") for item in packages if "==" in item)
+    required = ["torch", "transformers", "peft", "accelerate", "datasets", "evaluate",
+                "huggingface-hub", "tokenizers", "sentencepiece", "safetensors", "sacrebleu",
+                "optuna", "numpy", "pandas"]
+    if study == "peft":
+        required.append("sacremoses")
+    if comet:
+        required.append("unbabel-comet")
+    problems = []
+    if sys.version_info[:2] != (3, 10):
+        problems.append(f"Expected Python 3.10, found {sys.version.split()[0]}")
+    for package in required:
+        try:
+            version = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            version = "missing"
+        if version.split("+")[0] != pins[package]:
+            problems.append(f"{package}: expected {pins[package]}, found {version}")
+    if problems:
+        raise RuntimeError("; ".join(problems))
+
+
+def check_data(cfg, study):
+    from scripts.data.data_loader import DataManager
+    from scripts.data.dataset import TranslationDataset
+    from scripts.evaluation.terminology_metrics import load_term_pairs
+
+    train, val, test = DataManager(cfg).load_splits(include_test=True)
+    sample = train.subset(100, seed=42)
+    assert len(sample) == 100 and sample.samples == train.subset(100, seed=42).samples
+    print("NPD:", len(train), len(val), len(test))
+    if study == "peft":
+        data = ROOT / cfg["paths"]["data_dir"]
+        external = TranslationDataset.from_file(data / cfg["evaluation"]["equinor"],
+                                                cfg["model"]["src_lang"], cfg["model"]["tgt_lang"])
+        terms = load_term_pairs(data / cfg["evaluation"]["glossary"])
+        assert external and terms, "Missing Equinor sentences or glossary entries"
+        assert all(row.source.strip() and row.target.strip()
+                   and str((row.metadata or {}).get("en_doc_id", "")).strip() not in ("", "None")
+                   for row in external.samples), "Invalid Equinor document mapping"
+        print("Equinor:", len(external), "Glossary:", len(terms))
+
+
+def check_model(name, model):
+    """Validate the exact snapshot the training launcher will select, without loading weights."""
+    from transformers import AutoConfig, AutoTokenizer
+    from scripts.model.base_trainer import cached_snapshot
+
+    folder = cached_snapshot(model["pretrained"], Path(os.environ["MT_OIL_MODEL_CACHE"]))
+    config = AutoConfig.from_pretrained(folder, local_files_only=True)
+    assert config.is_encoder_decoder, f"Not a translation checkpoint: {folder}"
+    tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True)
+    if name == "opus":
+        import sacremoses
+        assert f">>{model['tgt_lang']}<<" in tokenizer.supported_language_codes
+    else:
+        for language in (model["src_lang"], model["tgt_lang"]):
+            token = (tokenizer.get_lang_id(language) if name == "m2m100"
+                     else tokenizer.convert_tokens_to_ids(language))
+            assert token not in (None, tokenizer.unk_token_id), f"Missing language: {language}"
+    print("Cached:", folder)
+
+
+def check_metrics(comet):
+    from scripts.evaluation.base_evaluator import BaseEvaluator
+
+    evaluator = BaseEvaluator(use_comet=comet)
+    reference = ["Dette er en enkel test."]
+    scores = evaluator.evaluate_all(["This is a simple test."], reference, reference)
+    assert scores["bleu"] > .99 and scores["chrf"] > 99
+    if comet and scores.get("comet_status") != "ok":
+        raise RuntimeError("Check Unbabel/wmt22-comet-da and xlm-roberta-large caches")
+
+
+def check_offline(study, comet):
+    """Report all missing components in one pass so a missing OPUS cache cannot hide other issues."""
+    # Step 1: Refuse online lookups before importing any Hugging Face libraries.
+    os.environ.update(HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", HF_EVALUATE_OFFLINE="1")
+    # Some evaluation libraries also use direct HTTP fallbacks outside the Hub.
+    def offline_only(event, args):
+        if event in ("socket.connect", "socket.getaddrinfo"):
+            raise OSError("Network access disabled during offline checks")
+
+    sys.addaudithook(offline_only)
+    cfg = read_config()
+    checks = [("mt26", check_dependencies, study, comet), ("data", check_data, cfg, study)]
+    for name in (BACKBONES if study == "peft" else ["nllb"]):
+        checks.append((name, check_model, name, cfg[BACKBONES[name].config_key]))
+    checks.append(("metrics", check_metrics, comet))
+
+    # Step 2: Each component is independent. A single failure blocks the final pass.
+    failed = []
+    for label, check, *args in checks:
+        try:
+            check(*args)
+            print("OK:", label)
+        except Exception as exc:
+            print(f"FAILED: {label}: {type(exc).__name__}: {exc}")
+            failed.append(label)
+    if failed:
+        raise SystemExit("Offline checks failed: " + ", ".join(failed))
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--offline", choices=("lora", "peft"))
+    parser.add_argument("--comet", action="store_true")
+    args = parser.parse_args()
+    if args.comet and not args.offline:
+        parser.error("--comet requires --offline")
     if not __debug__:
         raise RuntimeError("Run checks without Python optimization")
     for path in ROOT.rglob("*.py"):
@@ -132,3 +248,5 @@ if __name__ == "__main__":
     subprocess.run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests",
                     "-p", "test_protocol.py"], cwd=ROOT, check=True)
     print("Release checks passed")
+    if args.offline:
+        check_offline(args.offline, args.comet)

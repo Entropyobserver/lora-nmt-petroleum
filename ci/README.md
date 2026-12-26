@@ -58,12 +58,14 @@ the latest matching push run, uploads a fresh private directory under
 `nmt-releases` and prints its path. Keep this path with the run records.
 Every upload gets a separate directory, even for the same commit.
 
-For PEFT only, place these two files under the private Pelle storage root
-before deployment, outside Git and outside the release directories:
+Both studies use the existing `conda_envs/mt26`. Deployment checks that
+interpreter before extracting anything. It does not update any environment.
+PEFT first checks `nmt-data/` under the private storage root, then the
+existing `mt_oil_no_peft/data/`. One directory must contain **both** files:
 
 ```text
-nmt-data/equinor/equinor_full/test.jsonl
-nmt-data/term/npd_glossary_cleaned.json
+equinor/equinor_full/test.jsonl
+term/npd_glossary_cleaned.json
 ```
 
 The PEFT deployment checks both files before creating the release and links
@@ -80,9 +82,18 @@ sbatch ci/smoke.sh lora  # or: sbatch ci/smoke.sh peft
 squeue -u "$USER"
 ```
 
-The CPU job checks NPD, cached weights, tokenizers and BLEU/chrF offline.
-PEFT mode also checks the glossary, Equinor document IDs and the M2M100
-and OPUS-MT caches. Check COMET separately before requesting Step D.
+The CPU job compares core dependencies with `Environment.yml`, reads NPD,
+loads the tokenizer and config, and scores a sample with BLEU/chrF offline.
+PEFT also checks the private files, Equinor document IDs, sacremoses, M2M100
+and `Helsinki-NLP/opus-mt-en-gmq` (not `jkorsvik/opus-mt-eng-nor`).
+Append `--comet` after the study name to load COMET and score one example
+offline before LoRA final evaluation or PEFT Step D.
+
+The launchers and checks use the same local checkpoints. Look under
+`hf_cache/` and `hf_cache/hub/` for a complete main revision, or one
+unambiguous complete alternative. Never mix revisions. The check verifies
+nonempty weight files or all listed shards, not the contents of the weights
+or GPU compatibility. The selected path is printed in the job log.
 Submit GPU jobs manually from that same directory using the main README.
 Keep dependent stages in the same release so that they share outputs.
 To return to a previous version, use its directory and check `REVISION`.

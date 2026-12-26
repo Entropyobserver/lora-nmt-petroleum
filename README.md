@@ -76,26 +76,15 @@ the data outside research/course contexts.
 
 ## Setup
 
-The recommended environment is provided in `Environment.yml`.
+LoRA and PEFT share `mt26`. For a new local installation only:
 
 ```bash
 conda env create -f Environment.yml
-conda activate mt_old_clone
+conda activate mt26
 ```
 
-For a minimal manual setup:
-
-```bash
-conda create -n mt_old_clone python=3.10
-conda activate mt_old_clone
-pip install torch transformers==4.57.6 peft==0.19.1 datasets evaluate pandas pyyaml optuna sacrebleu
-```
-
-For COMET evaluation in the final experiment:
-
-```bash
-pip install unbabel-comet
-```
+On Pelle, the launchers activate the existing `conda_envs/mt26` by path.
+See the [offline checks](ci/README.md#check-on-pelle) before training.
 
 ## Configuration
 

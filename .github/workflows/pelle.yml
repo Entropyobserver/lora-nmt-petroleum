@@ -59,5 +59,7 @@ jobs:
           subprocess.run([*pip, *(pins[name] for name in names)], check=True)
           PY
           python -m pip check
+      - name: Verify the shared mt26 training pins
+        run: python -B -c "from ci.check import check_dependencies; check_dependencies('peft', comet=False)"
       - name: Test training, scoring, Bootstrap and cost reports offline
         run: python -B -m unittest discover -s tests -v
