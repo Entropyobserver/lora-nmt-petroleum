@@ -58,6 +58,28 @@ the latest matching push run, uploads a fresh private directory under
 `nmt-releases` and prints its path. Keep this path with the run records.
 Every upload gets a separate directory, even for the same commit.
 
+### Code and results
+
+Under the private storage root, the layout after training is:
+
+```text
+nmt-releases/<commit>.<suffix>/    # code, REVISION and links
+mt_oil_no_runs/lora/run_01/        # LoRA experiments 1-6
+mt_oil_no_runs/peft/run_01/        # PEFT stages A-F
+mt_oil_no_runs/slurm_logs/<commit>.<suffix>/
+```
+
+Deployment links `outputs/lora/runs`, `outputs/peft/runs` and `logs` to the
+corresponding external directories. The same paths work in Slurm and in
+manual analysis commands. No historical folders are moved or renamed.
+Deployment alone does not start a batch or submit a job.
+
+Keep the same commit and batch name across seeds and stages. The first
+training job or PEFT plan records the release commit in the batch's
+`config.json`. To start a new batch, change only the relevant output path
+in `config.yaml` (`paths.output_dir` for LoRA, `peft.output_dir` for PEFT)
+to end in `run_02` before committing and checking the new release.
+
 Both studies use the existing `conda_envs/mt26`. Deployment checks that
 interpreter before extracting anything. It does not update any environment.
 PEFT first checks `nmt-data/` under the private storage root, then the

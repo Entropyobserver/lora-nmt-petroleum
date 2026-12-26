@@ -96,6 +96,7 @@ if [ "{study}" = peft ]; then
 fi
 # Step 2: Create links only inside the new release, leaving both inputs untouched.
 mkdir -p nmt-releases
+results="$PWD/mt_oil_no_runs"
 release=$(mktemp -d "$PWD/nmt-releases/{sha[:12]}.XXXXXXXX")
 cd "$release"
 tar -xzf -
@@ -105,9 +106,19 @@ if [ "{study}" = peft ]; then
     ln -s "$private_data/$glossary" "data/$glossary"
     echo "PEFT private inputs: $private_data"
 fi
-mkdir logs
+# Step 3: Keep results outside the release, even for commands run without Slurm.
+for family in lora peft; do
+    mkdir -p "$results/$family" "outputs/$family"
+    ln -s "$results/$family" "outputs/$family/runs"
+done
+# Slurm opens its log before the launcher can set environment variables.
+log_dir="$results/slurm_logs/$(basename "$release")"
+mkdir -p "$log_dir"
+ln -s "$log_dir" logs
 printf '%s\\n' {sha} > REVISION
 echo "Deployed to $release"
+echo "Results: $results"
+echo "Slurm logs: $log_dir"
 echo "For a CPU check, run: cd $release && sbatch ci/smoke.sh {study}"
 """
     subprocess.run(["ssh", "-T", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15",

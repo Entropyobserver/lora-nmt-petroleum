@@ -288,7 +288,7 @@ writing files. Specify a new output directory to export CSV tables:
 
 ```bash
 python analysis/lora/06_quality_cost.py
-python analysis/lora/06_quality_cost.py --run-dir outputs/lora/runs/review_01 --output-dir outputs/lora/runs/review_01/cost_tables
+python analysis/lora/06_quality_cost.py --run-dir outputs/lora/runs/run_01 --output-dir outputs/lora/runs/run_01/cost_tables
 ```
 
 `quality_cost.csv` joins individual scores and measurements. `cost_summary.csv`
@@ -305,7 +305,7 @@ Use a new figure directory. Choose one source per invocation:
 
 ```bash
 python analysis/lora/07_cost_plots.py --archive-root outputs/lora --output-dir outputs/lora/cost_review
-python analysis/lora/07_cost_plots.py --quality-cost outputs/lora/runs/review_01/cost_tables/quality_cost.csv --output-dir outputs/lora/runs/review_01/cost_figures
+python analysis/lora/07_cost_plots.py --quality-cost outputs/lora/runs/run_01/cost_tables/quality_cost.csv --output-dir outputs/lora/runs/run_01/cost_figures
 ```
 
 Experiment 1 plots validation BLEU against mean time, with sample SD for
@@ -575,17 +575,21 @@ Under the selected report directory:
 
 ## Outputs
 
-Experiment outputs are written under:
+Each study has its own `run_01`. One batch includes all stages and seeds.
+Use `run_02` for a new batch, not for the next seed.
 
 ```text
-outputs/lora/   # original six experiments and runs/<run_id>/
-outputs/peft/   # original PEFT jobs and runs/<run_id>/
+Study   Local default               Pelle storage under private/yaxj1/
+LoRA    outputs/lora/runs/run_01/   mt_oil_no_runs/lora/run_01/
+PEFT    outputs/peft/runs/run_01/   mt_oil_no_runs/peft/run_01/
 ```
 
-This directory is ignored by default because it may contain large checkpoints,
-logs, predictions, and model artifacts. Selected lightweight summaries and
-figures are archived under `outputs/` to document the current-script result
-checks against historical records.
+On Pelle, [deployment](ci/README.md) links the local paths to persistent
+storage outside the code release. Locally, set `MT_OIL_OUTPUT_ROOT` to an
+absolute directory to use the same `<root>/<study>/<run_id>/` layout.
+For explicit analysis paths such as `--run-dir` and `--output-dir`, use the
+actual location. Historical archives stay in place. New batches are not
+included in Git or the release package.
 
 ## Citation
 

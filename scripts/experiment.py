@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import os
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -24,10 +25,16 @@ def read_json(path: Path):
 
 
 # Step 2: Create the experiment folder and log.
-def experiment_dir(cfg: dict, name: str, *, shared: bool = False, project: Path = ROOT) -> Path:
+def experiment_dir(cfg: dict, name: str = "", *, shared: bool = False, project: Path = ROOT) -> Path:
     root = run_root(cfg, project)
     root.mkdir(parents=True, exist_ok=True)
+    # A new release must not resume jobs trained with another commit.
+    revision = project / "REVISION"
+    if revision.is_file():
+        cfg = dict(cfg, release_commit=revision.read_text(encoding="utf-8").strip())
     _save_or_check_config(root / "config.json", cfg)
+    if not name:
+        return root
 
     folder = root / name
     folder.mkdir(exist_ok=shared)
@@ -113,13 +120,27 @@ def metrics_files(folder: Path, pattern: str) -> list[Path]:
 
 # Shared checks for LoRA and PEFT.
 def run_root(cfg: dict | None = None, project: Path = ROOT) -> Path:
+    """Resolve the same batch for training, evaluation and plots."""
     if cfg is None:
         cfg = read_config(project)
-    path = (project / cfg["paths"]["output_dir"]).resolve()
+    # Step 1: Keep the study and batch separate from historical results.
     family = cfg.get("study", "lora")
-    runs = (project / "outputs" / family / "runs").resolve()
-    if family not in ("lora", "peft") or runs not in path.parents:
+    batch = Path(cfg["paths"]["output_dir"])
+    if family not in ("lora", "peft") or batch.parent != Path("outputs", family, "runs"):
         raise ValueError(f"Choose a new output directory under outputs/{family}/runs/<run_id>")
+
+    # Step 2: Pelle links both studies at deployment. Local runs can use the MoE override.
+    runs = project / batch.parent
+    external = os.getenv("MT_OIL_OUTPUT_ROOT")
+    if (project / "REVISION").is_file():
+        if not runs.is_symlink() or not runs.is_dir():
+            raise RuntimeError(f"Missing release output link: {runs}")
+    elif external:
+        runs = Path(external) / family
+    runs = runs.resolve()
+    path = runs / batch.name
+    if path.resolve() != path:
+        raise ValueError(f"Run must stay inside {runs}")
     return path
 
 
@@ -158,7 +179,7 @@ def _save_or_check_config(snapshot: Path, cfg: dict) -> None:
     for _ in range(50):
         with suppress(json.JSONDecodeError):
             if read_json(snapshot) != settings:
-                raise RuntimeError("Configuration changed. Choose a new paths.output_dir.")
+                raise RuntimeError("Configuration or release changed. Choose a new output_dir for this study.")
             return
         time.sleep(0.1)
     raise RuntimeError(f"Incomplete configuration snapshot: {snapshot}")

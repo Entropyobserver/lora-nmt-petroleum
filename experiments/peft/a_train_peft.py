@@ -30,7 +30,7 @@ from experiments.peft.peft_config import (
 )
 from scripts.data.data_loader import DataManager, check_inputs
 from scripts.evaluation.base_evaluator import check_scores
-from scripts.experiment import experiment_dir, get_logger, read_json, run_root
+from scripts.experiment import experiment_dir, get_logger, read_json
 from scripts.runtime_cost import finish_cost, log_cost, start_cost
 
 
@@ -320,8 +320,7 @@ def main(*, robustness=False):
 
     # Step 2: Export the plan without loading models.
     if args.write_jobs:
-        root = run_root(cfg)
-        root.mkdir(parents=True, exist_ok=True)
+        root = experiment_dir(cfg)
         write_json(root / BY_FOLDER[folder].plan, jobs)
         return
 

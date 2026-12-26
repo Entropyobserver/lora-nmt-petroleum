@@ -1,6 +1,7 @@
 """Lightweight checks also run in the release without ML dependencies."""
 import json
 import logging
+import os
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -27,6 +28,12 @@ from scripts.experiment import experiment_dir, metrics_files, require_complete, 
 
 
 class ProtocolTests(unittest.TestCase):
+    def setUp(self):
+        # Never write test fixtures into the user's experiment storage.
+        env = patch.dict(os.environ, MT_OIL_OUTPUT_ROOT="")
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_numeric_formats_repetition_and_identifiers(self):
         def score(source, prediction, scoring="v2"):
             return number_preservation([source], [prediction], scoring=scoring)["number_preservation"]
@@ -574,6 +581,43 @@ class ProtocolTests(unittest.TestCase):
                     patch("scripts.experiment.time.sleep"), self.assertRaisesRegex(RuntimeError, "Incomplete"):
                 experiment_dir(cfg, "exp2", shared=True, project=root)
             self.assertFalse((folder.parent / "exp2").exists())
+
+    def test_external_run_storage(self):
+        with tempfile.TemporaryDirectory() as work:
+            project = Path(work).resolve() / "code"
+            results = project.parent / "mt_oil_no_runs"
+            os.environ["MT_OIL_OUTPUT_ROOT"] = str(results)
+            for family in ("lora", "peft"):
+                cfg = dict(study=family, paths=dict(output_dir=f"outputs/{family}/runs/run_01"))
+                folder = experiment_dir(cfg, "exp1", project=project)
+                self.assertEqual(folder, results / family / "run_01/exp1")
+                self.assertEqual(run_root(cfg, project), folder.parent)
+                cfg["paths"]["output_dir"] = f"outputs/{family}/runs/.."
+                with self.assertRaises(ValueError):
+                    run_root(cfg, project)
+            self.assertFalse(project.exists())
+
+    @unittest.skipIf(os.name == "nt", "Pelle uses Linux directory symlinks")
+    def test_release_links_and_revision(self):
+        with tempfile.TemporaryDirectory() as work:
+            project = Path(work).resolve() / "nmt-releases/code"
+            results = project.parents[1] / "mt_oil_no_runs/peft"
+            link = project / "outputs/peft/runs"
+            link.parent.mkdir(parents=True)
+            revision = project / "REVISION"
+            revision.write_text("a" * 40)
+            cfg = dict(study="peft", paths=dict(output_dir="outputs/peft/runs/run_01"))
+            with self.assertRaisesRegex(RuntimeError, "Missing release output link"):
+                experiment_dir(cfg, project=project)
+            results.mkdir(parents=True)
+            link.symlink_to(results, target_is_directory=True)
+            root = experiment_dir(cfg, project=project)
+            self.assertEqual(root, results / "run_01")
+            self.assertEqual(experiment_dir(cfg, "exp1", project=project), root / "exp1")
+            revision.write_text("b" * 40)
+            with self.assertRaisesRegex(RuntimeError, "release changed"):
+                experiment_dir(cfg, "exp2", project=project)
+            self.assertFalse((root / "exp2").exists())
 
     def test_study_isolation(self):
         with tempfile.TemporaryDirectory() as work:

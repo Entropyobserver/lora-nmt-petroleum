@@ -21,7 +21,7 @@ generation:
 # Study 1: LoRA domain adaptation (Experiments 1-6)
 paths:
   data_dir: .
-  output_dir: outputs/lora/runs/review_01
+  output_dir: outputs/lora/runs/run_01
 
 # Fixed adapter in Experiments 1 and 6. Experiments 2-5 replace r, alpha
 # and dropout but keep the same target modules.
@@ -84,7 +84,7 @@ experiment:
 
 # Study 2: PEFT comparison. All methods use the same NPD subset per seed.
 peft:
-  output_dir: outputs/peft/runs/review_01
+  output_dir: outputs/peft/runs/run_01
   train_size: 8000
   seeds: [42, 123, 456]
 

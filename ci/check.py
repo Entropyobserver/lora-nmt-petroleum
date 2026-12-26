@@ -86,6 +86,7 @@ def check_summaries(tmp):
     train.parent.mkdir(parents=True, exist_ok=True)
     train.write_text(json.dumps([{}] * 100), encoding="utf-8")
     env = dict(os.environ, PROJECT_ROOT=str(tmp))
+    env.pop("MT_OIL_OUTPUT_ROOT", None)
     for name, folder, runs in (
         ("a_data_scaling", "exp1_data_scaling", [
             (f"size_100/seed_{seed}", dict(data_size=100, seed=seed, val_bleu=score, val_chrf=70, test_bleu=1-score))
