@@ -6,8 +6,8 @@
 #SBATCH -t 12:00:00
 #SBATCH -J peft_grid
 #SBATCH --array=0-11
-#SBATCH -o logs/%x-%A_%a.out
-#SBATCH -e logs/%x-%A_%a.err
+#SBATCH -o ../mt_oil_no_runs/slurm_logs/%x-%A_%a.out
+#SBATCH -e ../mt_oil_no_runs/slurm_logs/%x-%A_%a.err
 
 # Step 1: Use the shared environment and cache locations.
 set -e

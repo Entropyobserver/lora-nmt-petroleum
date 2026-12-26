@@ -127,9 +127,9 @@ Training errors stop the current script. Earlier outputs stay in place.
 To start over, choose a fresh `paths.output_dir`. Optuna pruning is a normal
 trial outcome and does not stop the search.
 
-For CI checks and manual delivery to an isolated UPPMAX Pelle directory,
-see the [Pelle release guide](ci/README.md). Create the `logs` directory
-before submitting a job with `sbatch`.
+On Pelle, work from `private/yaxj1/mt_oil_no/`. Slurm opens logs in
+`../mt_oil_no_runs/slurm_logs/` before the scripts start. See the
+[deployment guide](ci/README.md) for directory setup and checks.
 
 ### A. Data Scaling
 
@@ -584,8 +584,10 @@ LoRA    outputs/lora/runs/run_01/   mt_oil_no_runs/lora/run_01/
 PEFT    outputs/peft/runs/run_01/   mt_oil_no_runs/peft/run_01/
 ```
 
-On Pelle, [deployment](ci/README.md) links the local paths to persistent
-storage outside the code release. Locally, set `MT_OIL_OUTPUT_ROOT` to an
+On Pelle, the code in `mt_oil_no/` reads and writes batches directly under
+the sibling `mt_oil_no_runs/`. No output links are needed. For the explicit
+cost commands above, use `../mt_oil_no_runs/lora/run_01` in place of
+`outputs/lora/runs/run_01`. Locally, set `MT_OIL_OUTPUT_ROOT` to an
 absolute directory to use the same `<root>/<study>/<run_id>/` layout.
 For explicit analysis paths such as `--run-dir` and `--output-dir`, use the
 actual location. Historical archives stay in place. New batches are not

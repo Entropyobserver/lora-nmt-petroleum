@@ -129,12 +129,14 @@ def run_root(cfg: dict | None = None, project: Path = ROOT) -> Path:
     if family not in ("lora", "peft") or batch.parent != Path("outputs", family, "runs"):
         raise ValueError(f"Choose a new output directory under outputs/{family}/runs/<run_id>")
 
-    # Step 2: Pelle links both studies at deployment. Local runs can use the MoE override.
+    # Step 2: Pelle stores both studies next to the code, never inside it.
     runs = project / batch.parent
     external = os.getenv("MT_OIL_OUTPUT_ROOT")
     if (project / "REVISION").is_file():
-        if not runs.is_symlink() or not runs.is_dir():
-            raise RuntimeError(f"Missing release output link: {runs}")
+        storage = project.parent / "mt_oil_no_runs"
+        runs = storage / family
+        if project.name != "mt_oil_no" or not runs.is_dir() or storage.is_symlink() or runs.is_symlink():
+            raise RuntimeError(f"Check the Pelle code and result directories: {project}, {runs}")
     elif external:
         runs = Path(external) / family
     runs = runs.resolve()

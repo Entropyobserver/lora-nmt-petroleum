@@ -3,7 +3,7 @@
 #SBATCH -p pelle
 #SBATCH -t 00:15:00
 #SBATCH -J nmt-check
-#SBATCH -o logs/check-%j.log
+#SBATCH -o ../mt_oil_no_runs/slurm_logs/check-%j.log
 
 set -e
 

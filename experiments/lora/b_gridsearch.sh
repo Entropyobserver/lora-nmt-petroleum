@@ -6,8 +6,8 @@
 #SBATCH -t 6:00:00
 #SBATCH --array=0-26
 #SBATCH -J exp2_gridsearch
-#SBATCH -o logs/exp2-%A_%a.out
-#SBATCH -e logs/exp2-%A_%a.err
+#SBATCH -o ../mt_oil_no_runs/slurm_logs/exp2-%A_%a.out
+#SBATCH -e ../mt_oil_no_runs/slurm_logs/exp2-%A_%a.err
 
 # Step 1: Prepare a separate cache for each array task.
 set -e

@@ -5,8 +5,8 @@
 #SBATCH --gres=gpu:1
 #SBATCH -t 48:00:00
 #SBATCH -J compare_lora
-#SBATCH -o logs/compare_lora_%j.out
-#SBATCH -e logs/compare_lora_%j.err
+#SBATCH -o ../mt_oil_no_runs/slurm_logs/compare_lora_%j.out
+#SBATCH -e ../mt_oil_no_runs/slurm_logs/compare_lora_%j.err
 
 set -e
 source "${SLURM_SUBMIT_DIR:-$PWD}/ci/smoke.sh"

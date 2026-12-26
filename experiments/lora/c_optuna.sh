@@ -5,8 +5,8 @@
 #SBATCH --gres=gpu:1
 #SBATCH -t 48:00:00
 #SBATCH -J optuna_en_no
-#SBATCH -o logs/optuna_en_no_%j.out
-#SBATCH -e logs/optuna_en_no_%j.err
+#SBATCH -o ../mt_oil_no_runs/slurm_logs/optuna_en_no_%j.out
+#SBATCH -e ../mt_oil_no_runs/slurm_logs/optuna_en_no_%j.err
 
 set -e
 # Step 1: Choose a stage before loading the training environment.

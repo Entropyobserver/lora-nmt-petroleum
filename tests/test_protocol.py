@@ -597,27 +597,47 @@ class ProtocolTests(unittest.TestCase):
                     run_root(cfg, project)
             self.assertFalse(project.exists())
 
-    @unittest.skipIf(os.name == "nt", "Pelle uses Linux directory symlinks")
-    def test_release_links_and_revision(self):
+    def test_pelle_storage_and_revision(self):
         with tempfile.TemporaryDirectory() as work:
-            project = Path(work).resolve() / "nmt-releases/code"
-            results = project.parents[1] / "mt_oil_no_runs/peft"
-            link = project / "outputs/peft/runs"
-            link.parent.mkdir(parents=True)
+            project = Path(work).resolve() / "mt_oil_no"
+            project.mkdir()
+            results = project.parent / "mt_oil_no_runs/peft"
             revision = project / "REVISION"
             revision.write_text("a" * 40)
             cfg = dict(study="peft", paths=dict(output_dir="outputs/peft/runs/run_01"))
-            with self.assertRaisesRegex(RuntimeError, "Missing release output link"):
+            with self.assertRaisesRegex(RuntimeError, "Pelle code and result"):
                 experiment_dir(cfg, project=project)
             results.mkdir(parents=True)
-            link.symlink_to(results, target_is_directory=True)
+            os.environ["MT_OIL_OUTPUT_ROOT"] = str(project.parent / "mt_oil_moe_runs")
             root = experiment_dir(cfg, project=project)
             self.assertEqual(root, results / "run_01")
+            self.assertFalse((project / "outputs").exists())
             self.assertEqual(experiment_dir(cfg, "exp1", project=project), root / "exp1")
             revision.write_text("b" * 40)
             with self.assertRaisesRegex(RuntimeError, "release changed"):
                 experiment_dir(cfg, "exp2", project=project)
             self.assertFalse((root / "exp2").exists())
+
+    def test_pelle_private_inputs_use_one_source(self):
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work)
+            project = base / "mt_oil_no"
+            project.mkdir()
+            (project / "REVISION").write_text("a" * 40)
+            shared = registry.read_shared_config()
+            glossary = Path(shared["peft"]["glossary"]).relative_to("data")
+            test = Path(shared["peft"]["equinor_test"]).relative_to("data")
+            private, old = base / "nmt-data", base / "mt_oil_no_peft/data"
+            with patch.object(registry, "ROOT", project), patch.object(registry, "read_shared_config", return_value=shared):
+                for path in (private / test, old / glossary, old / test, private / glossary):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("fixture")
+                    inputs = registry.read_config()["evaluation"]
+                    if not (old / test).exists():
+                        self.assertEqual(inputs["equinor"], shared["peft"]["equinor_test"])
+                    else:
+                        source = private if (private / glossary).exists() else old
+                        self.assertEqual(inputs, dict(equinor=str(source / test), glossary=str(source / glossary)))
 
     def test_study_isolation(self):
         with tempfile.TemporaryDirectory() as work:

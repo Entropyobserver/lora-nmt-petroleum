@@ -50,29 +50,34 @@ existing Pelle account, project directory and Conda setup from the jobs.
 
 ```powershell
 python ci/pelle.py --deploy         # LoRA only
-python ci/pelle.py --deploy --peft  # Alternative: include private links for PEFT
+python ci/pelle.py --deploy --peft  # Alternative: also require the private PEFT inputs
 ```
 
-Authenticate in the SSH terminal. The command checks the exact commit against
-the latest matching push run, uploads a fresh private directory under
-`nmt-releases` and prints its path. Keep this path with the run records.
-Every upload gets a separate directory, even for the same commit.
+Authenticate in the SSH terminal. The command verifies the exact commit
+against the latest matching push run and installs it as `mt_oil_no/`.
+It refuses to overwrite an existing checkout, including a symlink.
+Before a later update, check `squeue -u "$USER"` and wait for all jobs
+using this code (including pending jobs) to finish. Keep the existing
+directory as a backup before installing another commit. Do not move
+`mt_oil_no_runs/` or the historical PEFT project.
 
 ### Code and results
 
 Under the private storage root, the layout after training is:
 
 ```text
-nmt-releases/<commit>.<suffix>/    # code, REVISION and links
+mt_oil_no/                         # code and REVISION (Git commit)
 mt_oil_no_runs/lora/run_01/        # LoRA experiments 1-6
 mt_oil_no_runs/peft/run_01/        # PEFT stages A-F
-mt_oil_no_runs/slurm_logs/<commit>.<suffix>/
+mt_oil_no_runs/slurm_logs/         # Slurm output by job ID
 ```
 
-Deployment links `outputs/lora/runs`, `outputs/peft/runs` and `logs` to the
-corresponding external directories. The same paths work in Slurm and in
-manual analysis commands. No historical folders are moved or renamed.
-Deployment alone does not start a batch or submit a job.
+Deployment prepares the three result directories (lora, peft, slurm_logs)
+without starting a batch or submitting a job. With `REVISION` present,
+training and analysis resolve the configured batch under the sibling
+`mt_oil_no_runs/` instead of local `outputs/`. A missing study directory
+is an error. For manual SFTP delivery, copy the verified package and
+`REVISION` to a new `mt_oil_no/` and create the same three directories.
 
 Keep the same commit and batch name across seeds and stages. The first
 training job or PEFT plan records the release commit in the batch's
@@ -90,14 +95,15 @@ equinor/equinor_full/test.jsonl
 term/npd_glossary_cleaned.json
 ```
 
-The PEFT deployment checks both files before creating the release and links
-only those files under `data/`. Keep them unchanged throughout the study.
+The PEFT deployment checks both files before installing the code. PEFT
+reads the pair directly in place. Keep the input directories unchanged.
 The deployment uses the committed package, never local uncommitted edits.
 
 ## Check on Pelle
 
 From the printed directory on Pelle, run these commands to submit a short
-CPU job and check the queue. Review `logs/check-<jobid>.log` before training.
+CPU job and check the queue. Review
+`../mt_oil_no_runs/slurm_logs/check-<jobid>.log` before training.
 
 ```bash
 sbatch ci/smoke.sh lora  # or: sbatch ci/smoke.sh peft
@@ -118,4 +124,4 @@ nonempty weight files or all listed shards, not the contents of the weights
 or GPU compatibility. The selected path is printed in the job log.
 Submit GPU jobs manually from that same directory using the main README.
 Keep dependent stages in the same release so that they share outputs.
-To return to a previous version, use its directory and check `REVISION`.
+Check `REVISION` before continuing a batch.

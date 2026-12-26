@@ -66,6 +66,9 @@ def check_jobs(exp):
     for script in [*EXPERIMENTS.rglob("*.sh"), ROOT / "ci" / "smoke.sh"]:
         subprocess.run([bash, "-n", script.relative_to(ROOT).as_posix()], cwd=ROOT, check=True)
         body = script.read_text(encoding="utf-8")
+        for line in body.splitlines():
+            if line.startswith(("#SBATCH -o ", "#SBATCH -e ")):
+                assert line.split()[2].startswith("../mt_oil_no_runs/slurm_logs/"), script
         for path in re.findall(r'python "\$PROJECT_ROOT/([^"]+\.py)"', body):
             assert (ROOT / path).is_file(), path
     for name, count in counts.items():

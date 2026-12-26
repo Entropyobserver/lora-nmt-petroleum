@@ -74,6 +74,12 @@ def deploy(sha, archive, *, peft=False):
 set -eu
 umask 077
 cd {BASE}
+release="$PWD/mt_oil_no"
+results="$PWD/mt_oil_no_runs"
+if [ -e "$release" ] || [ -L "$release" ]; then
+    echo "Refusing to overwrite $release. Check queued and running jobs first." >&2
+    exit 1
+fi
 command -v sbatch >/dev/null
 test -x conda_envs/mt26/bin/python || {{ echo "Missing conda_envs/mt26" >&2; exit 1; }}
 test -r ~/miniconda3/etc/profile.d/conda.sh
@@ -93,33 +99,23 @@ if [ "{study}" = peft ]; then
         echo "Need $external and $glossary together under nmt-data or mt_oil_no_peft/data" >&2
         exit 1
     fi
-fi
-# Step 2: Create links only inside the new release, leaving both inputs untouched.
-mkdir -p nmt-releases
-results="$PWD/mt_oil_no_runs"
-release=$(mktemp -d "$PWD/nmt-releases/{sha[:12]}.XXXXXXXX")
-cd "$release"
-tar -xzf -
-if [ "{study}" = peft ]; then
-    mkdir -p data/equinor/equinor_full data/term
-    ln -s "$private_data/$external" "data/$external"
-    ln -s "$private_data/$glossary" "data/$glossary"
     echo "PEFT private inputs: $private_data"
 fi
-# Step 3: Keep results outside the release, even for commands run without Slurm.
-for family in lora peft; do
-    mkdir -p "$results/$family" "outputs/$family"
-    ln -s "$results/$family" "outputs/$family/runs"
+# Step 2: Slurm opens logs before the job script runs. Never replace existing results.
+for dir in "$results" "$results/lora" "$results/peft" "$results/slurm_logs"; do
+    test ! -L "$dir" || exit 1
+    mkdir -p "$dir"
+    test -w "$dir"
 done
-# Slurm opens its log before the launcher can set environment variables.
-log_dir="$results/slurm_logs/$(basename "$release")"
-mkdir -p "$log_dir"
-ln -s "$log_dir" logs
-printf '%s\\n' {sha} > REVISION
+# Step 3: Publish only a complete upload. Never swap code under active jobs.
+stage=$(mktemp -d "$PWD/.mt_oil_no.XXXXXXXX")
+tar -xzf - -C "$stage"
+printf '%s\\n' {sha} > "$stage/REVISION"
+mv -nT "$stage" "$release"
+test ! -d "$stage" || {{ echo "Destination appeared during upload; kept $stage" >&2; exit 1; }}
 echo "Deployed to $release"
 echo "Results: $results"
-echo "Slurm logs: $log_dir"
-echo "For a CPU check, run: cd $release && sbatch ci/smoke.sh {study}"
+echo "Slurm logs: $results/slurm_logs"
 """
     subprocess.run(["ssh", "-T", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=15",
                     "yaxj1@pelle.uppmax.uu.se", command], input=archive, check=True)
@@ -131,7 +127,7 @@ def main():
     mode.add_argument("--check-worktree", action="store_true", help="Test uncommitted local files in isolation")
     mode.add_argument("--check", action="store_true", help="Test the HEAD archive locally")
     mode.add_argument("--deploy", action="store_true", help="Require green CI and upload HEAD")
-    parser.add_argument("--peft", action="store_true", help="Link private PEFT inputs on Pelle during deployment")
+    parser.add_argument("--peft", action="store_true", help="Require private PEFT inputs on Pelle before deployment")
     args = parser.parse_args()
     if args.peft and not args.deploy:
         parser.error("--peft requires --deploy")

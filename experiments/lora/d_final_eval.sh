@@ -5,8 +5,8 @@
 #SBATCH --gres=gpu:l40s:1
 #SBATCH -t 48:00:00
 #SBATCH -J final_eval_en_no
-#SBATCH -o logs/final_eval_en_no_%j.out
-#SBATCH -e logs/final_eval_en_no_%j.err
+#SBATCH -o ../mt_oil_no_runs/slurm_logs/final_eval_en_no_%j.out
+#SBATCH -e ../mt_oil_no_runs/slurm_logs/final_eval_en_no_%j.err
 
 # Step 1: Load the shared environment.
 set -e

@@ -60,7 +60,15 @@ def read_config():
     # Step 2: Keep external evaluation separate from DataManager's NPD splits.
     data = shared["data"]
     root = ROOT / shared["paths"]["data_dir"]
-    external = (root / study["equinor_test"]).resolve()
+    evaluation = {"equinor": study["equinor_test"], "glossary": study["glossary"]}
+    # Pelle reads both private inputs from one directory, without copying them.
+    if (ROOT / "REVISION").is_file():
+        for folder in ("nmt-data", "mt_oil_no_peft/data"):
+            paths = {k: ROOT.parent / folder / Path(v).relative_to("data") for k, v in evaluation.items()}
+            if all(p.is_file() and p.stat().st_size for p in paths.values()):
+                evaluation = {k: str(p) for k, p in paths.items()}
+                break
+    external = (root / evaluation["equinor"]).resolve()
     if any((root / data[key]).resolve() == external for key in ("train", "val", "test")):
         raise ValueError("Equinor is an external test set, not an NPD split")
     if study["baselines"]["full_ft"]["fp16"] is not False:
@@ -76,7 +84,7 @@ def read_config():
         "opus": study["opus"],
         "generation": shared["generation"],
         "data": data,
-        "evaluation": {"equinor": study["equinor_test"], "glossary": study["glossary"]},
+        "evaluation": evaluation,
         "paths": dict(shared["paths"], output_dir=study["output_dir"]),
         "training": study["training"],
         "methods": study["methods"],
