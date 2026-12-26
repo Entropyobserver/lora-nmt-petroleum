@@ -17,7 +17,35 @@ env/
 .ipynb_checkpoints/
 
 # Experiment outputs and logs
-outputs/
+/outputs/*
+!/outputs/README.md
+!/outputs/lora/
+/outputs/lora/*
+!/outputs/lora/exp[1-5]_*/
+/outputs/lora/exp[1-5]_*/**
+!/outputs/lora/exp[1-5]_*/old_results/
+!/outputs/lora/exp[1-5]_*/new_results/
+!/outputs/lora/exp[1-5]_*/figures/
+!/outputs/lora/exp[1-5]_*/new_results/figures/
+!/outputs/lora/exp[1-5]_*/old_results/*.csv
+!/outputs/lora/exp[1-5]_*/old_results/*.json
+!/outputs/lora/exp[1-5]_*/old_results/*.png
+!/outputs/lora/exp[1-5]_*/new_results/*.csv
+!/outputs/lora/exp[1-5]_*/new_results/*.json
+!/outputs/lora/exp[1-5]_*/new_results/figures/*.png
+!/outputs/lora/exp[1-5]_*/figures/*.png
+!/outputs/lora/exp[3-5]_*/results.csv
+!/outputs/lora/exp3_*/top_configs.json
+!/outputs/lora/exp4_*/best_config.json
+!/outputs/lora/exp4_*/results.json
+!/outputs/lora/exp4_*/summary.csv
+!/outputs/lora/exp5_*/all_results.*
+/outputs/lora/**/test_predictions.json
+!/outputs/lora/exp6_method_comparison/
+/outputs/lora/exp6_method_comparison/*
+!/outputs/lora/exp6_method_comparison/old_results/
+/data/equinor/
+/data/term/
 logs/
 *.log
 *.out

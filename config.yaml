@@ -1,66 +1,160 @@
+# Shared inputs. Paths are relative to the project root.
 project:
   name: lora-nmt-translation
-  seed: 42
+  seed: 42  # Fixed subset in Experiments 2-4; also the training seed in 2-3.
 
 model:
   pretrained: facebook/nllb-200-distilled-600M
-  src_lang: eng_Latn   
-  tgt_lang: nob_Latn   
+  src_lang: eng_Latn
+  tgt_lang: nob_Latn
   max_length: 128
-  dtype: float16
-
-lora:
-  r: 16
-  alpha: 32
-  dropout: 0.1
-  target_modules: [q_proj, v_proj, k_proj, out_proj]
-
-training:
-  epochs: 3
-  batch_size: 4
-  grad_accumulation: 4
-  lr: 5.0e-4
-  warmup_steps: 100
-  eval_steps: 200
-  early_stopping_patience: 3
-  fp16: true
-
-generation:
-  max_length: 128
-  num_beams: 5
 
 data:
   train: data/final_splits_npd/train.json
   val:   data/final_splits_npd/val.json
   test:  data/final_splits_npd/test.json
 
+generation:
+  max_length: 128
+  num_beams: 5
+
+# Study 1: LoRA domain adaptation (Experiments 1-6)
 paths:
-  output_dir: outputs
-  models_dir: trained_models
   data_dir: .
+  output_dir: outputs/lora/runs/review_01
+
+# Fixed adapter in Experiments 1 and 6. Experiments 2-5 replace r, alpha
+# and dropout but keep the same target modules.
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.1
+  target_modules: [q_proj, v_proj, k_proj, out_proj]
+
+# Experiment 6 uses ft_lr and FP32 for full fine-tuning.
+training:
+  epochs: 3
+  batch_size: 4
+  grad_accumulation: 4
+  lr: 5.0e-4
+  ft_lr: 5.0e-5
+  warmup_ratio: 0.1
+  eval_strategy: epoch
+  save_strategy: epoch
+  early_stopping_patience: 0  # Fixed epoch budget; ASHA only in Stage 1.
+  fp16: true
 
 experiment:
+  # Training seeds for Experiments 1, 4, 5 and 6.
   seeds: [42, 123, 456]
+
+  # 1. Data scaling: one subset per size and seed. "full" uses every pair.
   train_sizes: [100, 500, 1000, 2000, 4000, 6000, 8000, 10000, full]
-  num_trials: 50
+
+  # 2. Grid search: compare all combinations on one fixed subset.
   gridsearch:
     train_size: 8000
     r: [8, 16, 32]
     alpha: [16, 32, 64]
     dropout: [0.0, 0.1, 0.2]
+
+  # 3. Optuna: screen candidates on a smaller subset, with ASHA pruning.
+  num_trials: 50
   stage1:
     train_size: 2000
     epochs: 1
-    early_stopping_patience: 1
-    eval_steps: 100
+    eval_strategy: steps
+    eval_steps: 40
+    save_strategy: "no"
+    max_candidates: 5
     r: [8, 16, 32]
     alpha: [16, 32, 64]
     dropout_min: 0.0
     dropout_max: 0.2
     dropout_step: 0.05
+
+  # 4. Validate the shortlist across seeds and select by mean validation BLEU.
+  # 5. Final evaluation reuses the winner and trains on the full split.
   stage2:
     train_size: 8000
-    runs: 3
     epochs: 3
-    early_stopping_patience: 3
+    early_stopping_patience: 0
+
+  # 6. The paired LoRA/FT sizes are defined in e_lora_vs_ft.build_data_sizes().
+
+# Study 2: PEFT comparison. All methods use the same NPD subset per seed.
+peft:
+  output_dir: outputs/peft/runs/review_01
+  train_size: 8000
+  seeds: [42, 123, 456]
+
+  # Shared PEFT training schedule. Learning rates come from each method.
+  training:
+    epochs: 3
+    batch_size: 4
+    grad_accumulation: 4
+    warmup_steps: 100
+    eval_strategy: steps
     eval_steps: 200
+    save_strategy: steps
+    save_steps: 200
+    early_stopping_patience: 3
+    fp16: true
+    use_cache: false
+
+  # Two levels per axis, low capacity first. Keep array order stable.
+  methods:
+    lora:
+      r: [8, 32]
+      alpha: [16, 64]
+      dropout: 0.0
+      lr: 5.0e-4
+      target_modules: [q_proj, v_proj, k_proj, out_proj]
+
+    prefix:
+      num_virtual_tokens: [10, 50]
+      lr: [1.0e-4, 5.0e-4]
+
+    ia3:
+      lr: [1.0e-4, 5.0e-4]
+      attn:
+        target_modules: [k_proj, v_proj]
+        feedforward_modules: []
+      attn_ffn:
+        target_modules: [k_proj, v_proj, fc2]
+        feedforward_modules: [fc2]
+
+    bitfit:
+      bias_scope: [attention, all]  # Attention projections only, then all biases.
+      lr: [1.0e-4, 5.0e-4]
+
+    # Native NLLB bottleneck, not an AdapterHub checkpoint.
+    adapter:
+      adapter_type: nllb_post_ffn_v1
+      reduction_factor: [32, 8]  # Larger reduction means a smaller bottleneck.
+      lr: [5.0e-5, 1.0e-4]
+
+  # Run separately with --baseline zero_shot or --baseline full_ft.
+  baselines:
+    zero_shot: {}  # No training.
+    full_ft:
+      lr: 5.0e-5
+      fp16: false
+
+  # Optional robustness check: repeat only the LoRA grid.
+  m2m:
+    pretrained: facebook/m2m100_418M
+    src_lang: en
+    tgt_lang: "no"
+
+  # Marian uses the target code as a source prefix (>>nob<<), not a forced BOS.
+  opus:
+    pretrained: Helsinki-NLP/opus-mt-en-gmq
+    src_lang: eng
+    tgt_lang: nob
+
+  # External test only. Validation and checkpoint selection always use NPD.
+  equinor_test: data/equinor/equinor_full/test.jsonl
+  glossary: data/term/npd_glossary_cleaned.json
+  scoring: v2                 # legacy: substring terms and exact number strings
+  validation_reference: raw  # decoded reproduces the historical validation labels

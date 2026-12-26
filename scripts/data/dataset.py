@@ -1,3 +1,9 @@
+"""Translation data for LoRA and PEFT.
+
+Input: JSON or JSONL sentence pairs with optional metadata.
+Output: ordered samples or a reproducible subset without replacement.
+"""
+
 import json
 import random
 from pathlib import Path
@@ -12,6 +18,10 @@ class TranslationSample:
     source: str
     target: str
     metadata: Optional[Dict] = None
+
+    @classmethod
+    def from_dict(cls, row: dict):
+        return cls(row["source"], row["target"], row.get("metadata"))
 
     def to_dict(self) -> Dict:
         return {
@@ -38,6 +48,10 @@ class TranslationDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict:
         return self.samples[idx].to_dict()
 
+    def to_list(self) -> list[dict]:
+        """Return sentence pairs in their original order for the trainer."""
+        return [sample.to_dict() for sample in self.samples]
+
     @classmethod
     def from_json(
         cls,
@@ -48,15 +62,7 @@ class TranslationDataset(Dataset):
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
 
-        samples = [
-            TranslationSample(
-                source=item["source"],
-                target=item["target"],
-                metadata=item.get("metadata"),
-            )
-            for item in data
-        ]
-
+        samples = [TranslationSample.from_dict(row) for row in data]
         return cls(samples, src_lang=src_lang, tgt_lang=tgt_lang)
 
     @classmethod
@@ -66,23 +72,8 @@ class TranslationDataset(Dataset):
         src_lang: str = "eng_Latn",
         tgt_lang: str = "nob_Latn",
     ) -> "TranslationDataset":
-        samples = []
-
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-
-                item = json.loads(line)
-                samples.append(
-                    TranslationSample(
-                        source=item["source"],
-                        target=item["target"],
-                        metadata=item.get("metadata"),
-                    )
-                )
-
+        with open(path, encoding="utf-8") as file:
+            samples = [TranslationSample.from_dict(json.loads(line)) for line in file if line.strip()]
         return cls(samples, src_lang=src_lang, tgt_lang=tgt_lang)
 
     @classmethod
@@ -102,18 +93,13 @@ class TranslationDataset(Dataset):
 
         raise ValueError(f"Unsupported dataset file format: {path}")
 
-    def to_json(self, path: Path):
+    def to_json(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
 
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(
-                [sample.to_dict() for sample in self.samples],
-                f,
-                ensure_ascii=False,
-                indent=2,
-            )
+            json.dump(self.to_list(), f, ensure_ascii=False, indent=2)
 
-    def to_jsonl(self, path: Path):
+    def to_jsonl(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
 
         with open(path, "w", encoding="utf-8") as f:
@@ -123,12 +109,17 @@ class TranslationDataset(Dataset):
                 )
 
     def subset(self, size: int, seed: int = 42) -> "TranslationDataset":
-        if size >= len(self.samples):
+        """Sample without replacement. Never silently shorten a requested run."""
+        if type(size) is not int or not 1 <= size <= len(self):
+            raise ValueError(f"Expected a training size from 1 to {len(self)}, got {size!r}")
+        if size == len(self):
             return self
 
+        # Step 1: Draw indices without changing the model's random state.
         rng = random.Random(seed)
         indices = sorted(rng.sample(range(len(self.samples)), size))
 
+        # Step 2: Restore file order within the sampled subset.
         return TranslationDataset(
             [self.samples[i] for i in indices],
             src_lang=self.src_lang,

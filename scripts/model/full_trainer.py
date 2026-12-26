@@ -1,7 +1,8 @@
-import gc
-import shutil
-from pathlib import Path
-from typing import Dict, List
+"""Fine-tune existing parameters without adding modules.
+
+Input: pretrained translation model and shared training settings.
+Output: a translation model with all parameters or only selected biases trainable.
+"""
 
 import torch
 from transformers import AutoModelForSeq2SeqLM
@@ -10,45 +11,41 @@ from scripts.model.base_trainer import BaseTrainer
 
 
 class FullTrainer(BaseTrainer):
-
-    def __init__(self, model_name: str, src_lang: str, tgt_lang: str):
-        super().__init__(model_name, src_lang, tgt_lang)
+    """FP32 baseline shared by LoRA Experiment 6 and the PEFT study."""
 
     def setup_model(self, **kwargs):
-        # fp32 for stability — full fine-tuning with fp16 can diverge
+        # Step 1: Use FP32 for stability during full fine-tuning.
         model = AutoModelForSeq2SeqLM.from_pretrained(
             self.model_name,
             torch_dtype=torch.float32,
             device_map="auto",
         )
 
-        # all 600M parameters are trainable
-        for param in model.parameters():
-            param.requires_grad = True
-
-        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        total = sum(p.numel() for p in model.parameters())
-        print(f"Trainable params: {trainable:,} / {total:,} ({100*trainable/total:.1f}%)")
-
+        # Step 2: Update the entire backbone, not an adapter.
+        model.requires_grad_(True)
         return model
 
-    def train(self, train_data: List[Dict], val_data: List[Dict], config: Dict) -> Dict:
+    def training_args(self, config):
+        return super().training_args({**config, "fp16": False})
 
-        # force fp32 regardless of what config says
-        config = dict(config)
-        config["fp16"] = False
 
-        result = super().train(train_data, val_data, config)
+class BitFitTrainer(BaseTrainer):
+    """Train attention projection biases or every bias in NLLB."""
 
-        # full_ft model is large (~2.4GB), delete after evaluation to save disk space
-        if config.get("save_final_model", False):
-            final_path = Path(config["output_dir"]) / "final_model"
-            final_path.mkdir(parents=True, exist_ok=True)
-            result["trainer"].save_model(str(final_path))
-            result["final_model_path"] = str(final_path)
+    def setup_model(self, bias_scope: str, **kwargs):
+        # Step 1: Keep FP32 parameters for AMP updates and generation outside autocast.
+        if bias_scope not in ("attention", "all"):
+            raise ValueError(f"Unknown BitFit scope: {bias_scope}")
+        model = AutoModelForSeq2SeqLM.from_pretrained(
+            self.model_name, torch_dtype=torch.float32, device_map="auto",
+        )
 
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        return result
+        # Step 2: Include decoder cross-attention, but not attention layer norms.
+        model.requires_grad_(False)
+        for name, parameter in model.named_parameters():
+            attention = ".self_attn." in name or ".encoder_attn." in name
+            if name.endswith(".bias") and (bias_scope == "all" or attention):
+                parameter.requires_grad_(True)
+        if not any(p.requires_grad for p in model.parameters()):
+            raise ValueError(f"No {bias_scope} biases found in {self.model_name}")
+        return model
