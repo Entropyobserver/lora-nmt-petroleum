@@ -255,6 +255,14 @@ class ExperimentTests(unittest.TestCase):
                 for split in ("npd", "equinor"):
                     self.assertTrue((path / split / "cost.json").is_file())
                     self.assertTrue((path / f"{split}_predictions.json").is_file())
+                # The mock trainer does not write its cost. Supply the record for a repeat submission.
+                (path / "training").mkdir()
+                diagnostic.write_json(path / "training/cost.json",
+                                      dict(self.cost, train_samples=2, **job["parameters"]))
+                diagnostic.run_job(cfg, job, folder)
+                with self.assertRaisesRegex(ValueError, "Training settings changed"):
+                    changed = dict(job, parameters=dict(job["parameters"], learning_rate=.01))
+                    diagnostic.run_job(cfg, changed, folder)
             train, val = trainer.train.call_args.args[:2]
             self.assertEqual([row["source"] for row in train], ["train", "train"])
             self.assertEqual([row["source"] for row in val], ["val"])
@@ -264,6 +272,7 @@ class ExperimentTests(unittest.TestCase):
                 path = self.out / registry.BASELINES / "zero_shot/seed_42/result.json"
                 info = json.loads(path.read_text())["metadata"]
                 self.assertEqual(set(info["data"]), {"test", "equinor", "glossary"})
+                diagnostic.run_job(cfg, baseline, registry.BASELINES)
             self.assertEqual(trainer.train.call_count, 3)
             self.assertEqual(trainer.generate_predictions.call_count, 8)
 
@@ -494,6 +503,60 @@ class ExperimentTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Environment.yml"):
                 trainer.setup_model()
             load.assert_not_called()
+
+    def test_prefix_restores_best_checkpoint_before_generation(self):
+        import torch
+        from tokenizers import Tokenizer, models
+        from transformers import M2M100Config, M2M100ForConditionalGeneration, PreTrainedTokenizerFast
+        from scripts.model.prefix_trainer import PrefixTrainer
+
+        # Step 1: Use the real Trainer with a tiny local backbone and tokenizer.
+        vocab = {"<pad>": 0, "<unk>": 1, "</s>": 2, "en": 3, "no": 4, "oil": 5, "olje": 6}
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(models.WordLevel(vocab, unk_token="<unk>")),
+            pad_token="<pad>", unk_token="<unk>", eos_token="</s>",
+            model_input_names=["input_ids", "attention_mask"],
+        )
+        config = M2M100Config(
+            vocab_size=len(vocab), d_model=16, encoder_layers=1, decoder_layers=1,
+            encoder_attention_heads=2, decoder_attention_heads=2, encoder_ffn_dim=32,
+            decoder_ffn_dim=32, pad_token_id=0, eos_token_id=2, decoder_start_token_id=2,
+            encoder_layerdrop=0., decoder_layerdrop=0.,
+        )
+        torch.manual_seed(42)
+        backbone = M2M100ForConditionalGeneration(config)
+        runner = PrefixTrainer.__new__(PrefixTrainer)
+        runner.src_lang, runner.tgt_lang, runner.tokenizer = "en", "no", tokenizer
+        runner.load_frozen_backbone = lambda: backbone.requires_grad_(False)
+        settings = dict(
+            output_dir=str(self.out / "prefix"), seed=42, num_virtual_tokens=10,
+            epochs=1, batch_size=1, gradient_accumulation_steps=1, learning_rate=.01,
+            eval_strategy="steps", save_strategy="steps", eval_steps=1, save_steps=1,
+            fp16=False, use_cache=False, max_length=8, generation_max_length=5,
+            generation_num_beams=2, save_final_model=True,
+        )
+
+        # Step 2: Make step 1 win. Record actual prefix weights at each validation.
+        model = runner.setup_model(num_virtual_tokens=10)
+        weights = []
+
+        def score(_):
+            weights.append(model.prompt_encoder["default"].embedding.weight.detach().clone())
+            return dict(bleu=.2 if len(weights) == 2 else .6, chrf=70., chrf_pp=68.)
+
+        runner.setup_model = Mock(return_value=model)
+        runner.compute_metrics = score
+        rows = [dict(source="oil", target="olje")]
+        result = runner.train(rows * 2, rows, settings)
+
+        # Step 3: The post-training evaluation and translation must use the winner.
+        self.assertEqual(Path(result["trainer"].state.best_model_checkpoint).name, "checkpoint-1")
+        self.assertEqual(len(weights), 3)
+        self.assertFalse(torch.equal(weights[0], weights[1]))
+        torch.testing.assert_close(weights[2], weights[0])
+        self.assertTrue((Path(result["final_model_path"]) / "adapter_config.json").is_file())
+        test = TranslationDataset([TranslationSample("oil", "olje")], "en", "no")
+        self.assertEqual(len(runner.generate_predictions(result["model"], test, settings)), 1)
 
     def test_legacy_peft_uses_decoded_labels_and_m2m_language_ids(self):
         runner = Mock(validation_references=None, tgt_lang="no", source_prefix="")

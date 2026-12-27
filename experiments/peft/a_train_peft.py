@@ -12,32 +12,40 @@ Output under {method}/{config_id}/seed_{seed}/:
 
 import argparse
 import hashlib
-import json
 import os
 import platform
 import subprocess
 import sys
 import time
 import traceback
+from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from experiments.peft.peft_config import (
-    ALL_METHODS, BACKBONES, BASELINES, BY_FOLDER, GRID, ROOT,
+    ALL_METHODS, BACKBONES, BASELINES, BY_FOLDER, DOMAIN_METRICS, GRID, ROOT,
     diagnostic_jobs, read_config, robustness_config,
 )
 from scripts.data.data_loader import DataManager, check_inputs
 from scripts.evaluation.base_evaluator import check_scores, log_scores
-from scripts.experiment import experiment_dir, get_logger, read_json
+from scripts.experiment import experiment_dir, get_logger, read_json, write_json as save_json
 from scripts.runtime_cost import finish_cost, log_cost, start_cost
 
 
-def write_json(path, data):
-    body = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False)
-    with path.open("x", encoding="utf-8") as file:
-        file.write(body)
+# Never replace existing PEFT artifacts or publish non-finite scores.
+write_json = partial(save_json, mode="x", ensure_ascii=False, allow_nan=False)
+
+
+def input_records(cfg, job):
+    """Fingerprint the exact inputs used for training or frozen evaluation."""
+    files = cfg["data"] if job["method"] != "zero_shot" else {"test": cfg["data"]["test"]}
+    root = ROOT / cfg["paths"]["data_dir"]
+    return {
+        key: {"path": name, "sha256": hashlib.sha256((root / name).read_bytes()).hexdigest()}
+        for key, name in {**files, **cfg["evaluation"]}.items()
+    }
 
 
 def run_metadata(cfg, job, settings, comet):
@@ -63,19 +71,10 @@ def run_metadata(cfg, job, settings, comet):
         except PackageNotFoundError:
             versions[package] = None
 
-    # Step 3: Fingerprint the actual inputs. Zero-shot never reads train or validation.
-    splits = ["test", "equinor", "glossary"]
-    if job["method"] != "zero_shot":
-        splits.extend(["train", "val"])
-    data = {}
-    inputs = {**cfg["data"], **cfg["evaluation"]}
-    for split in splits:
-        name = inputs[split]
-        path = ROOT / cfg["paths"]["data_dir"] / name
-        data[split] = {"path": name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    # Step 3: Keep the inputs and settings with every result.
     return {
         "git": git, "versions": versions, "slurm_job_id": os.getenv("SLURM_JOB_ID"),
-        "model": cfg["model"], "settings": settings, "comet": comet, "data": data,
+        "model": cfg["model"], "settings": settings, "comet": comet, "data": input_records(cfg, job),
         "scoring": cfg["scoring"],
         "config_sha256": hashlib.sha256((ROOT / "config.yaml").read_bytes()).hexdigest(),
     }
@@ -136,8 +135,11 @@ def parameter_counts(trainable, total):
     }
 
 
-def zero_shot(trainer):
+def zero_shot(trainer, seed):
     """Reuse the tokenizer and generation loop without initializing a trainable model."""
+    from transformers import set_seed
+
+    set_seed(seed)
     model = trainer.load_frozen_backbone()
     trainer.configure_generation(model)
     return model, {
@@ -203,7 +205,34 @@ def job_directory(cfg, job, folder):
     return run_dir
 
 
-def check_completed_job(run_dir, job):
+def check_training_record(run_dir, result, job, cfg):
+    """Match the effective settings and input fingerprints, not just the job ID."""
+    path = run_dir / "result.json"
+    metadata = result.get("metadata", {})
+    if metadata.get("model") != cfg["model"] or metadata.get("scoring") != cfg["scoring"]:
+        raise ValueError(f"Model or scoring protocol changed: {path}")
+    if metadata.get("settings") != make_train_config(cfg, run_dir, job):
+        raise ValueError(f"Training settings changed: {path}")
+    if metadata.get("data") != input_records(cfg, job):
+        raise ValueError(f"Input files changed: {path}")
+    if "config_id" in job and result.get("parameters") != job["parameters"]:
+        raise ValueError(f"Parameters changed: {path}")
+    if job["method"] == "zero_shot":
+        if result.get("train_size") != 0:
+            raise ValueError(f"Expected a frozen baseline: {path}")
+        return
+
+    check_scores(result["validation"], loss=True)
+    cost = read_json(run_dir / "training" / "cost.json")
+    size = cfg["experiment"]["train_size"]
+    if size != "full" and result["train_size"] != size:
+        raise ValueError(f"Training size changed: {path}")
+    expected = dict(job["parameters"], status="completed", seed=job["seed"], train_samples=result["train_size"])
+    if any(cost.get(key) != value for key, value in expected.items()):
+        raise ValueError(f"Training cost does not match the job: {path}")
+
+
+def check_completed_job(run_dir, job, cfg, comet):
     """Skip a previous run only if its scores and both prediction files are complete."""
     # Step 1: A failed or interrupted job needs inspection, not an automatic retry.
     path = run_dir / "result.json"
@@ -214,12 +243,19 @@ def check_completed_job(run_dir, job):
     expected = job["method"], job.get("config_id"), job["seed"]
     if (method, result.get("config_id"), result.get("seed")) != expected:
         raise ValueError(f"Result does not match the requested job: {path}")
-    if method != "zero_shot":
-        check_scores(result["validation"], loss=True)
 
-    # Step 2: Match prediction counts to the original evaluation, not the current data.
+    # Step 2: Verify training and data before trusting the saved translations.
+    check_training_record(run_dir, result, job, cfg)
+
+    # Step 3: Require both evaluations. Missing COMET can be added in Step D.
     for test in ("npd", "equinor"):
-        check_scores(result["tests"][test])
+        scores = result["tests"][test]
+        check_scores(scores)
+        for key in DOMAIN_METRICS:
+            if type(scores.get(key)) not in (int, float) or not 0 <= scores[key] <= 1:
+                raise ValueError(f"Invalid {test} {key}: {path}")
+        if comet and scores.get("comet") is None:
+            raise ValueError(f"Missing {test} COMET. Run Step D on the saved predictions: {path}")
         cost = read_json(run_dir / test / "cost.json")
         rows = read_json(run_dir / f"{test}_predictions.json")
         if (cost["status"] != "completed" or cost["seed"] != job["seed"]
@@ -231,19 +267,19 @@ def check_completed_job(run_dir, job):
 
 
 def run_job(cfg, job, folder, *, comet=False):
-    # Step 1: Never replace a completed job or an existing checkpoint.
+    # Step 1: Select the backbone before checking or recording the job.
+    is_robustness = folder not in (GRID, BASELINES)
+    if is_robustness:
+        cfg = robustness_config(cfg, folder)
     run_dir = job_directory(cfg, job, folder)
     if run_dir.exists():
-        check_completed_job(run_dir, job)
+        check_completed_job(run_dir, job, cfg, comet)
         print(f"Already completed: {run_dir}")
         return
     run_dir.mkdir(parents=True, exist_ok=False)
     logger = get_logger(run_dir, "run.log")
 
     # Step 2: Record the actual backbone and job settings before model setup.
-    is_robustness = folder not in (GRID, BASELINES)
-    if is_robustness:
-        cfg = robustness_config(cfg, folder)
     logger.info("Starting %s", job)
     metadata = {}
     try:
@@ -253,10 +289,7 @@ def run_job(cfg, job, folder, *, comet=False):
         # Step 3: Train one model or use the frozen zero-shot baseline.
         trainer = get_trainer(job["method"], cfg)
         if job["method"] == "zero_shot":
-            from transformers import set_seed
-
-            set_seed(job["seed"])
-            model, result = zero_shot(trainer)
+            model, result = zero_shot(trainer, job["seed"])
         else:
             model, result = train_one(cfg, job, trainer, settings, logger)
 
@@ -324,7 +357,10 @@ def main(*, robustness=False):
     # Step 2: Export the plan without loading models.
     if args.write_jobs:
         root = experiment_dir(cfg)
-        write_json(root / BY_FOLDER[folder].plan, jobs)
+        plan = BY_FOLDER[folder].plan
+        if folder == GRID and args.method:
+            plan = f"diagnostic_jobs_{args.method}.json"
+        write_json(root / plan, jobs)
         return
 
     # Step 3: Train and score the selected job.

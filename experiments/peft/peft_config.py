@@ -73,7 +73,7 @@ def read_config():
     if study["baselines"]["full_ft"]["fp16"] is not False:
         raise ValueError("The full fine-tuning baseline requires FP32")
 
-    cfg = {
+    return {
         "study": "peft",
         "project": shared["project"],
         "scoring": scoring,
@@ -90,7 +90,6 @@ def read_config():
         "baselines": study["baselines"],
         "experiment": {"train_size": study["train_size"], "seeds": study["seeds"]},
     }
-    return cfg
 
 
 def backbone_option(parser):
@@ -152,12 +151,17 @@ def method_axes(method, settings):
             continue
         fixed = method == "lora" and key == "lr"
         values = [settings[key]] if fixed else settings[key]
-        if not isinstance(values, list) or not fixed and (len(values) != 2 or values[0] == values[1]):
+        if not isinstance(values, list) or (not fixed and len(values) != 2):
             raise ValueError(f"{method} requires two distinct settings for {key}")
         types = (int, float) if key == "lr" else (int,)
         if any(type(x) not in types or not isfinite(x) or x <= 0 for x in values):
             raise ValueError(f"Invalid {method} {key}: {values}")
-        if not fixed and (values[0] > values[1]) != (key == "reduction_factor"):
+        if fixed:
+            continue
+        first, second = values
+        if first == second:
+            raise ValueError(f"{method} requires two distinct settings for {key}")
+        if (first > second) != (key == "reduction_factor"):
             raise ValueError(f"Expected low then high settings for {method} {key}")
 
     # Step 1: LoRA varies rank and alpha at a fixed learning rate.

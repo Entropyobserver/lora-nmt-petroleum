@@ -10,16 +10,19 @@ from transformers import AutoModelForSeq2SeqLM
 from scripts.model.base_trainer import BaseTrainer
 
 
+def load_fp32_backbone(model_name):
+    """Keep FP32 weights for full updates and BitFit bias updates."""
+    return AutoModelForSeq2SeqLM.from_pretrained(
+        model_name, torch_dtype=torch.float32, device_map="auto",
+    )
+
+
 class FullTrainer(BaseTrainer):
     """FP32 baseline shared by LoRA Experiment 6 and the PEFT study."""
 
     def setup_model(self, **kwargs):
         # Step 1: Use FP32 for stability during full fine-tuning.
-        model = AutoModelForSeq2SeqLM.from_pretrained(
-            self.model_name,
-            torch_dtype=torch.float32,
-            device_map="auto",
-        )
+        model = load_fp32_backbone(self.model_name)
 
         # Step 2: Update the entire backbone, not an adapter.
         model.requires_grad_(True)
@@ -36,9 +39,7 @@ class BitFitTrainer(BaseTrainer):
         # Step 1: Keep FP32 parameters for AMP updates and generation outside autocast.
         if bias_scope not in ("attention", "all"):
             raise ValueError(f"Unknown BitFit scope: {bias_scope}")
-        model = AutoModelForSeq2SeqLM.from_pretrained(
-            self.model_name, torch_dtype=torch.float32, device_map="auto",
-        )
+        model = load_fp32_backbone(self.model_name)
 
         # Step 2: Include decoder cross-attention, but not attention layer norms.
         model.requires_grad_(False)

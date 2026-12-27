@@ -251,12 +251,44 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Validation winners"):
                 bootstrap.load_results(folder, seeds)
 
+    def test_peft_plans_do_not_replace_each_other(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(training, "experiment_dir", return_value=Path(work)):
+            for method in (None, *registry.ALL_METHODS):
+                args = ["train", "--write-jobs"]
+                if method:
+                    args += ["--method", method]
+                with patch("sys.argv", args):
+                    training.main()
+            jobs = json.loads((Path(work) / "diagnostic_jobs.json").read_text())
+            self.assertEqual(len(jobs), 60)
+            for method in registry.ALL_METHODS:
+                plan = Path(work) / f"diagnostic_jobs_{method}.json"
+                self.assertEqual(json.loads(plan.read_text()), [j for j in jobs if j["method"] == method])
+                with self.assertRaises(FileExistsError):
+                    training.write_json(plan, [])
+            with self.assertRaises(ValueError):
+                training.write_json(Path(work) / "invalid.json", float("nan"))
+            self.assertFalse((Path(work) / "invalid.json").exists())
+
     def test_skip_only_complete_peft_jobs(self):
         job = registry.diagnostic_jobs([42])[0]
-        scores = dict(bleu=.55, chrf=72)
-        record = dict(job, validation=dict(scores, loss=.7), tests=dict(npd=scores, equinor=scores))
-        with tempfile.TemporaryDirectory() as work, patch.object(training, "get_trainer") as trainer:
+        cfg = registry.read_config()
+        scores = dict(bleu=.55, chrf=72, **dict.fromkeys(registry.DOMAIN_METRICS, .5))
+        with tempfile.TemporaryDirectory() as work, patch.object(training, "get_trainer") as trainer, \
+                patch.object(training, "make_train_config", return_value=job["parameters"]):
             root = Path(work)
+            cfg["paths"]["data_dir"] = str(root)
+            for filename in (*cfg["data"].values(), *cfg["evaluation"].values()):
+                path = root / filename
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("original")
+            metadata = dict(model=cfg["model"], scoring=cfg["scoring"], settings=job["parameters"],
+                            data=training.input_records(cfg, job))
+            record = dict(job, metadata=metadata, train_size=8000, validation=dict(scores, loss=.7),
+                          tests=dict(npd=scores, equinor=scores))
+            (root / "training").mkdir()
+            training.write_json(root / "training/cost.json",
+                                dict(seed=42, status="completed", train_samples=8000, **job["parameters"]))
             for test in record["tests"]:
                 (root / test).mkdir()
                 training.write_json(root / test / "cost.json", dict(seed=42, status="completed", sample_count=1))
@@ -264,18 +296,27 @@ class ProtocolTests(unittest.TestCase):
             result = root / "result.json"
             training.write_json(result, record)
             with patch.object(training, "job_directory", return_value=root):
-                training.run_job({}, job, registry.GRID)
+                training.run_job(cfg, job, registry.GRID)
                 with self.assertRaises(ValueError):
-                    training.run_job({}, dict(job, seed=123), registry.GRID)
+                    training.run_job(cfg, dict(job, seed=123), registry.GRID)
+                with self.assertRaisesRegex(ValueError, "Parameters changed"):
+                    training.run_job(cfg, dict(job, parameters=dict(job["parameters"], r=32)), registry.GRID)
+                with self.assertRaisesRegex(ValueError, "COMET"):
+                    training.run_job(cfg, job, registry.GRID, comet=True)
+                glossary = root / cfg["evaluation"]["glossary"]
+                glossary.write_text("changed")
+                with self.assertRaisesRegex(ValueError, "Input files changed"):
+                    training.run_job(cfg, job, registry.GRID)
+                glossary.write_text("original")
                 (root / "npd_predictions.json").write_text("[]")
                 with self.assertRaisesRegex(ValueError, "Incomplete npd"):
-                    training.run_job({}, job, registry.GRID)
+                    training.run_job(cfg, job, registry.GRID)
                 result.write_text("{")
                 with self.assertRaises(json.JSONDecodeError):
-                    training.run_job({}, job, registry.GRID)
+                    training.run_job(cfg, job, registry.GRID)
                 (root / "failed.json").write_text("{}")
                 with self.assertRaisesRegex(FileExistsError, "Unfinished"):
-                    training.run_job({}, job, registry.GRID)
+                    training.run_job(cfg, job, registry.GRID)
                 trainer.assert_not_called()
                 self.assertEqual(result.read_text(), "{")
 
