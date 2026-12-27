@@ -11,7 +11,7 @@ from typing import Dict, Iterable, List, Sequence
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from scripts.experiment import read_json, run_root
+from scripts.experiment import job_attempt, read_json, run_root
 
 DEFAULT_TRAIN = ROOT / "data" / "final_splits_npd" / "train.json"
 DEFAULT_TEST = ROOT / "data" / "final_splits_npd" / "test.json"
@@ -165,7 +165,18 @@ def measure_overlap(args, train_rows, test_rows):
 
 def score_predictions(predictions, test_rows, clean_indices, contaminated_indices):
     """Check sentence alignment before comparing the same subsets for every seed."""
-    files = sorted(predictions.glob("seed_*/test_predictions.json")) if predictions.is_dir() else [predictions]
+    files = [predictions]
+    if predictions.is_dir():
+        # A stopped job may have saved predictions before its evaluation finished.
+        files = []
+        for folder in sorted(predictions.glob("seed_*")):
+            original, retry = job_attempt(folder)
+            if retry.exists():
+                continue
+            if folder != original and not (folder / "evaluation/cost.json").is_file():
+                raise ValueError(f"Unfinished retry: {folder}")
+            if (folder / "test_predictions.json").is_file():
+                files.append(folder / "test_predictions.json")
     if not files:
         raise FileNotFoundError(f"No seed predictions in {predictions}; use --overlap-only for data checks")
 
@@ -184,7 +195,8 @@ def score_predictions(predictions, test_rows, clean_indices, contaminated_indice
         if clean["count"]:
             for key in ("bleu", "chrf"):
                 metrics[f"{key}_drop_full_minus_clean"] = full[key] - clean[key]
-        results[path.parent.name] = metrics
+        original, _ = job_attempt(path.parent)
+        results[original.name] = metrics
     return results
 
 

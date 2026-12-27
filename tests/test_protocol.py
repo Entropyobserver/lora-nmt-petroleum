@@ -13,8 +13,8 @@ import pandas as pd
 import yaml
 
 from experiments.lora import a_data_scaling as scaling, b_gridsearch as grid
+from experiments.lora import c_optuna_stage1 as stage1
 from experiments.lora import e_lora_vs_ft as compare
-from experiments.lora.c_optuna_stage1 import select_candidates
 from experiments.peft import a_train_peft as training, e_summary as reports
 from experiments.peft import f_bootstrap as bootstrap
 from experiments.peft import peft_config as registry
@@ -24,7 +24,7 @@ from scripts.evaluation.base_evaluator import BaseEvaluator, check_scores
 from scripts.evaluation.terminology_metrics import (
     build_target_index, domain_scores, number_preservation, terminology_metrics,
 )
-from scripts.experiment import experiment_dir, metrics_files, require_complete, run_root
+from scripts.experiment import experiment_dir, metrics_files, prepare_report, require_complete, run_root
 
 
 class ProtocolTests(unittest.TestCase):
@@ -532,9 +532,42 @@ class ProtocolTests(unittest.TestCase):
                         module.main()
                 self.assertFalse((root / "outputs").exists())
 
-    def test_paired_summary_rejects_failed_and_missing_full_runs(self):
+    def test_comparison_order_and_full_size(self):
+        jobs = compare.build_jobs(2000, [123, 42])
+        self.assertEqual(list(jobs), [(method, size, seed)
+                                     for method in ("lora", "ft")
+                                     for size in (1000, 2000) for seed in (123, 42)])
+        self.assertEqual(jobs["ft", 2000, 42], Path("ft/sizefull_seed42"))
+        for method in ("lora", "ft"):
+            single = compare.build_jobs(2000, [123, 42], method)
+            self.assertEqual(single, {job: path for job, path in jobs.items() if job[0] == method})
+        for seeds in ([], [42, 42]):
+            with self.assertRaises(ValueError):
+                compare.build_jobs(2000, seeds)
+
+    def test_comparison_rejects_invalid_times_before_writing_reports(self):
+        row = dict(method="ft", data_size=100, seed=42, test_bleu=.6, test_chrf=78,
+                   training_time_seconds=9, train_validation_seconds=5)
         with tempfile.TemporaryDirectory() as work:
-            raw = Path(work)
+            folder = Path(work)
+            for key in ("training_time_seconds", "train_validation_seconds"):
+                for value in (-1, float("inf"), float("nan"), None, True, "5"):
+                    bad = dict(row, **{key: value})
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                        compare.summarize_results([row, bad], folder, Mock())
+            with self.assertRaisesRegex(ValueError, "training_time_seconds"):
+                compare.summarize_results([{}], folder, Mock())
+            self.assertEqual(list(folder.iterdir()), [])
+            compare.check_training_times(dict(training_time_seconds=0), folder)
+
+    def test_paired_summary_rejects_failed_and_missing_full_runs(self):
+        cfg = dict(paths=dict(output_dir="outputs/lora/runs/check"), experiment=dict(seeds=[42]))
+        with (tempfile.TemporaryDirectory() as work, patch.dict(os.environ, MT_OIL_OUTPUT_ROOT=work),
+              patch.object(compare, "read_config", return_value=cfg), patch.object(compare, "get_logger"),
+              patch.object(compare, "DataManager", side_effect=AssertionError),
+              patch.object(compare, "BaseEvaluator", side_effect=AssertionError),
+              patch("sys.argv", ["compare", "--summarize"])):
+            raw = run_root(cfg) / "exp6_method_comparison/raw_runs"
             for method in ("lora", "ft"):
                 for size, label in [(1000, "1000"), (1500, "full")]:
                     folder = raw / method / f"size{label}_seed42"
@@ -543,21 +576,43 @@ class ProtocolTests(unittest.TestCase):
                                val_chrf=78, val_loss=.7, test_bleu=.6, test_chrf=77,
                                training_time_seconds=9)
                     (folder / "metrics.json").write_text(json.dumps(row))
-            self.assertEqual(len(compare.load_paired_results(raw, [42])), 4)
             path = raw / "ft/sizefull_seed42/metrics.json"
+            for key in ("training_time_seconds", "train_validation_seconds"):
+                path.write_text(json.dumps(dict(row, **{key: -2})))
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key) as error:
+                    compare.main()
+                self.assertIn(str(path), str(error.exception))
+                self.assertFalse((raw.parent / "combined").exists())
             path.write_text(json.dumps(dict(row, failed=True)))
             with self.assertRaisesRegex(ValueError, "Missing"):
-                compare.load_paired_results(raw, [42])
-            (raw / "lora/sizefull_seed42/metrics.json").write_text('{"failed": true}')
+                compare.main()
+            other = raw / "lora/sizefull_seed42/metrics.json"
+            other.write_text('{"failed": true}')
             with self.assertRaisesRegex(ValueError, "full training size"):
-                compare.load_paired_results(raw, [42])
+                compare.main()
+            self.assertFalse((raw.parent / "combined").exists())
+            path.write_text(json.dumps(row))
+            other.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                compare.main()
+            other.write_text(json.dumps(dict(row, method="lora")))
+            duplicate = raw / "ft/sizefull_seed42_retry_1/metrics.json"
+            duplicate.parent.mkdir()
+            duplicate.write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                compare.main()
+            self.assertFalse((raw.parent / "combined").exists())
+            duplicate.write_text('{"failed": true}')
+            compare.main()
+            saved = raw.parent / "combined/comparison_results.json"
+            self.assertEqual(len(json.loads(saved.read_text())), 4)
 
     def test_invalid_scores_never_enter_ranking(self):
         row = dict(trial=0, r=8, alpha=64, dropout=0, bleu=.6, chrf=78, loss=.7)
         for key, value in [("bleu", float("nan")), ("chrf", float("inf")),
                            ("loss", float("-inf")), ("bleu", 60), ("chrf", 101)]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
-                select_candidates([{**row, key: value}], 1)
+                check_scores({**row, key: value})
         with self.assertRaises(ValueError):
             check_scores(dict(val_bleu=.6, val_chrf=78), "val_", loss=True)
 
@@ -565,7 +620,18 @@ class ProtocolTests(unittest.TestCase):
         rows = [dict(trial=i, r=r, alpha=64, dropout=0, bleu=b, chrf=c)
                 for i, (r, b, c) in enumerate([(8, .7, 77), (8, .5, 77), (16, .55, 78),
                                                (32, .55, 77), (64, .5, 70)])]
-        result = select_candidates(rows, 3)
+        trials = pd.DataFrame(rows).rename(columns={
+            "trial": "number", "r": "params_r", "alpha": "params_alpha",
+            "dropout": "params_dropout", "bleu": "value", "chrf": "user_attrs_chrf",
+        })
+        trials["state"] = "COMPLETE"
+        study = SimpleNamespace(trials_dataframe=trials.copy)
+        with tempfile.TemporaryDirectory() as work:
+            stage1.summarize_results(study, Path(work), Mock(), 3)
+            result = json.loads((Path(work) / "top_configs.json").read_text())
+            trials.loc[0, "value"] = float("nan")
+            with self.assertRaisesRegex(ValueError, "BLEU"):
+                stage1.summarize_results(study, Path(work), Mock(), 3)
         self.assertEqual([(r["r"], r["pareto_layer"]) for r in result], [(8, 1), (16, 1), (32, 2)])
         self.assertEqual(result[0]["trials"], [0, 1])
         self.assertAlmostEqual(result[0]["bleu"], .6)
@@ -707,12 +773,69 @@ class ProtocolTests(unittest.TestCase):
                         module.summarize_results(root, [job], None, logging.getLogger())
                     self.assertFalse((root / "summaries").exists())
 
-    def test_grid_keeps_first_configuration_on_tie(self):
+    def test_resume_protects_reports_and_configuration(self):
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, MT_OIL_OUTPUT_ROOT=work):
+            cfg = dict(paths=dict(output_dir="outputs/lora/runs/check"))
+            for name, method in [("exp5_final_eval", None), ("exp6_method_comparison", "ft")]:
+                files = ("all_results.csv",) if method is None else ("summary.csv",)
+                folder = prepare_report(cfg, name, files, method=method, resume=False)
+                with self.assertRaises(FileExistsError):
+                    prepare_report(cfg, name, files, method=method, resume=False)
+                with self.assertRaises(RuntimeError):
+                    prepare_report(dict(cfg, changed=True), name, files, method=method, resume=True)
+                self.assertEqual(prepare_report(cfg, name, files, method=method, resume=True), folder)
+                path = folder / files[0]
+                path.write_text("original")
+                with self.assertRaises(FileExistsError):
+                    prepare_report(cfg, name, files, method=method, resume=True)
+                self.assertEqual(path.read_text(), "original")
+
+    def test_grid_keeps_array_order(self):
+        config = dict(r=[16, 8], alpha=[64, 32], dropout=[0.1, 0.0])
+        jobs = grid.build_jobs({"experiment": {"gridsearch": config}})
+        self.assertEqual(jobs, [
+            (16, 64, 0.1), (16, 64, 0.0), (16, 32, 0.1), (16, 32, 0.0),
+            (8, 64, 0.1), (8, 64, 0.0), (8, 32, 0.1), (8, 32, 0.0),
+        ])
+
+    def test_grid_rejects_failed_configuration_with_valid_scores(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            jobs = [(16, 64, 0.0), (32, 64, 0.0)]
+            path = root / "r8_a64_d0.0"
+            path.mkdir()
+            metrics = dict(config=dict(r=8, alpha=64, dropout=0.0), failed=True,
+                           val_metrics=dict(bleu=.99, chrf=99, loss=.01))
+            (path / "metrics.json").write_text(json.dumps(metrics))
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                grid.summarize_results(root, [(8, 64, 0.0)], None, logging.getLogger())
+            self.assertFalse((root / "summaries").exists())
+
+    def test_grid_distinguishes_missing_time_from_zero(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            jobs = [(8, 64, 0.0), (16, 64, 0.0)]
             for rank, alpha, dropout in jobs:
-                path = grid.run_dir_for(root, rank, alpha, dropout)
+                folder = root / f"r{rank}_a{alpha}_d{dropout}"
+                folder.mkdir()
+                metrics = dict(config=dict(r=rank, alpha=alpha, dropout=dropout),
+                               val_metrics=dict(bleu=.61, chrf=78, loss=.7))
+                if rank == 16:
+                    metrics["training_time"] = 0
+                (folder / "metrics.json").write_text(json.dumps(metrics))
+            grid.summarize_results(root, jobs, None, Mock())
+            rows = json.loads((root / "summaries/results.json").read_text())
+            times = {row["r"]: row["training_time_seconds"] for row in rows}
+            self.assertEqual(times, {8: None, 16: 0})
+            table = pd.read_csv(root / "summaries/results.csv", index_col="r", keep_default_na=False)
+            self.assertEqual(table.loc[8, "training_time_seconds"], "")
+            self.assertEqual(float(table.loc[16, "training_time_seconds"]), 0)
+
+    def test_grid_keeps_first_sorted_path_on_tie(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            jobs = [(8, 64, 0.0), (16, 64, 0.0)]
+            for rank, alpha, dropout in jobs:
+                path = root / f"r{rank}_a{alpha}_d{dropout}"
                 path.mkdir()
                 metrics = dict(config=dict(r=rank, alpha=alpha, dropout=dropout),
                                val_metrics=dict(bleu=.61, chrf=78, loss=.7))
@@ -720,6 +843,34 @@ class ProtocolTests(unittest.TestCase):
             grid.summarize_results(root, jobs, None, logging.getLogger())
             best = json.loads((root / "summaries/best_config.json").read_text())
             self.assertEqual(best["r"], 16)
+            review = root / "review"
+            review.mkdir()
+            grid.summarize_results(review, jobs, root, logging.getLogger())
+            for name in ("results.csv", "results.json", "best_config.json"):
+                self.assertEqual((root / "summaries" / name).read_bytes(),
+                                 (review / "archive_review" / name).read_bytes())
+
+    def test_scaling_preserves_array_order_and_checks_sizes(self):
+        cfg = {"experiment": {"train_sizes": [100, "full"], "seeds": [123, 42]}}
+        with patch.object(scaling, "training_size", return_value=500):
+            self.assertEqual(scaling.build_jobs(cfg), [(100, 123), (100, 42), (500, 123), (500, 42)])
+            for invalid in [0, -1, 501, True, 100.5]:
+                cfg["experiment"]["train_sizes"] = [100, invalid]
+                with self.assertRaises(ValueError):
+                    scaling.build_jobs(cfg)
+
+    def test_scaling_failed_run_with_valid_scores_is_missing(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for seed in (42, 123):
+                folder = root / "raw_runs/size_100" / f"seed_{seed}"
+                folder.mkdir(parents=True)
+                row = dict(data_size=100, seed=seed, val_bleu=.99 if seed == 123 else .6,
+                           val_chrf=78, failed=seed == 123)
+                (folder / "metrics.json").write_text(json.dumps(row))
+            with self.assertRaisesRegex(ValueError, "Missing.*123"):
+                scaling.summarize_results(root, [(100, 42), (100, 123)], None, logging.getLogger())
+            self.assertFalse((root / "summaries").exists())
 
     def test_scaling_uses_validation_only(self):
         with tempfile.TemporaryDirectory() as work:
@@ -735,6 +886,14 @@ class ProtocolTests(unittest.TestCase):
             best = json.loads((root / "summaries/best_model.json").read_text())
             self.assertEqual(best["seed"], 2)
             self.assertNotIn("test_bleu", rows[0])
+
+            # Reviewing an archive must produce the same tables in a separate folder.
+            review = root / "review"
+            review.mkdir()
+            scaling.summarize_results(review, [(100, 1), (100, 2)], root / "raw_runs", logging.getLogger())
+            for name in ("results.csv", "results.json", "summary.csv", "best_model.json"):
+                self.assertEqual((root / "summaries" / name).read_bytes(),
+                                 (review / "archive_review" / name).read_bytes())
             (root / "metrics.json").touch()
             with self.assertRaises(ValueError):
                 metrics_files(root, "**/metrics.json")

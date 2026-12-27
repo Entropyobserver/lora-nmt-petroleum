@@ -124,7 +124,7 @@ def check_summaries(tmp):
         else:
             assert list(table) == ["r", "alpha", "dropout", "val_bleu", "val_chrf", "val_loss",
                                    "model_path", "training_time_seconds", "failed"]
-            # r=16 and r=32 tie; the first in the original run order wins.
+            # r=16 and r=32 tie; the first sorted metrics path wins.
             assert json.loads((output / "best_config.json").read_text())["r"] == 16
 
 
@@ -238,13 +238,14 @@ def check_offline(study, comet):
 
 def smoke_settings(study, cfg, work):
     """Keep the real batch size, precision and trainable layers for each short run."""
-    from experiments.lora import e_lora_vs_ft as compare
     from experiments.peft.a_train_peft import make_train_config
 
     seed = cfg["experiment"]["seeds"][0]
     if study == "lora":
-        yield "lora", compare.build_train_config(cfg, "lora", seed, work / "lora")
-        yield "full_ft", compare.build_train_config(cfg, "ft", seed, work / "full_ft")
+        from scripts.model.base_trainer import comparison_settings
+
+        yield "lora", comparison_settings(cfg, "lora", seed, work / "lora")
+        yield "full_ft", comparison_settings(cfg, "ft", seed, work / "full_ft")
     else:
         for method in ALL_METHODS:
             job = diagnostic_jobs([seed], [method], grids=cfg["methods"])[0]

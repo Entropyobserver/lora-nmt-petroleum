@@ -80,7 +80,7 @@ experiment:
     epochs: 3
     early_stopping_patience: 0
 
-  # 6. The paired LoRA/FT sizes are defined in e_lora_vs_ft.build_data_sizes().
+  # 6. The paired LoRA/FT sizes are defined in e_lora_vs_ft.build_jobs().
 
 # Study 2: PEFT comparison. All methods use the same NPD subset per seed.
 peft:

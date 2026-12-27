@@ -8,7 +8,9 @@
 #SBATCH -o ../mt_oil_no_runs/slurm_logs/compare_lora_%j.out
 #SBATCH -e ../mt_oil_no_runs/slurm_logs/compare_lora_%j.err
 
+# Step 1: Load the shared environment.
 set -e
 source "${SLURM_SUBMIT_DIR:-$PWD}/ci/smoke.sh"
 
-python "$PROJECT_ROOT/experiments/lora/e_lora_vs_ft.py" --method lora
+# Step 2: Optionally pass --resume, keeping this job on LoRA.
+python "$PROJECT_ROOT/experiments/lora/e_lora_vs_ft.py" "$@" --method lora

@@ -12,6 +12,7 @@ import yaml
 
 from experiments.lora import a_data_scaling as scaling
 from experiments.lora import b_gridsearch as grid
+from experiments.lora import c_optuna_stage1 as stage1
 from experiments.lora import c_optuna_stage2 as stage2
 from experiments.lora import d_final_eval as final
 from experiments.lora import e_lora_vs_ft as compare
@@ -19,7 +20,7 @@ from experiments.peft import a_train_peft as diagnostic
 from experiments.peft import peft_config as registry
 from scripts.data.data_loader import DataManager
 from scripts.data.dataset import TranslationDataset, TranslationSample
-from scripts.model.base_trainer import BaseTrainer
+from scripts.model.base_trainer import BaseTrainer, comparison_settings
 
 
 class ExperimentTests(unittest.TestCase):
@@ -89,36 +90,32 @@ class ExperimentTests(unittest.TestCase):
                 self.assertTrue(settings["fp16"])
 
     def test_experiment_overrides_stay_local(self):
-        candidate = dict(r=8, alpha=64, dropout=.2)
-        grid_cfg = grid.build_train_config(self.cfg, **candidate, config_output_dir=self.out)
-        stage_cfg = stage2.build_train_config(self.cfg, candidate, 123, self.out)
-        final_cfg = final.build_train_config(self.cfg, **candidate, seed=456, seed_dir=self.out)
-        ft = compare.build_train_config(self.cfg, "ft", 42, self.out)
-        lora = compare.build_train_config(self.cfg, "lora", 42, self.out)
+        ft = comparison_settings(self.cfg, "ft", 42, self.out)
+        lora = comparison_settings(self.cfg, "lora", 42, self.out)
 
-        self.assertEqual(grid_cfg["seed"], self.cfg["project"]["seed"])
-        self.assertEqual(stage_cfg["seed"], 123)
-        self.assertEqual(final_cfg["seed"], 456)
-        self.assertEqual(final_cfg["save_total_limit"], 2)
         self.assertEqual(lora["save_total_limit"], 1)
         self.assertEqual(lora["r"], self.cfg["lora"]["r"])
         self.assertNotIn("r", ft)
         self.assertFalse(ft["fp16"])
+        for settings in (ft, lora):
+            options = BaseTrainer.training_args(None, settings)
+            self.assertEqual(options.save_only_model, settings is ft)
+            self.assertEqual(options.save_strategy, "epoch")
+            self.assertTrue(options.load_best_model_at_end)
+            self.assertEqual(options.metric_for_best_model, "bleu")
         self.assertEqual(ft["learning_rate"], self.cfg["training"]["ft_lr"])
         self.assertEqual(lora["learning_rate"], self.cfg["training"]["lr"])
-        for settings in (grid_cfg, stage_cfg, final_cfg, ft, lora):
+        for settings in (ft, lora):
             self.assertEqual(settings["generation_num_beams"], self.cfg["generation"]["num_beams"])
             self.assertEqual(settings["warmup_ratio"], self.cfg["training"]["warmup_ratio"])
 
-    def test_optuna_schedule_without_running_a_study(self):
-        from experiments.lora import c_optuna_stage1 as stage1
-
-        settings = stage1.build_train_config(self.cfg, 8, 64, 0, self.out)
-        options = BaseTrainer.training_args(None, settings)
-        self.assertEqual((options.eval_strategy, options.eval_steps), ("steps", 40))
-        self.assertEqual(options.save_strategy, "no")
-        self.assertFalse(options.load_best_model_at_end)
-        self.assertFalse(settings["save_final_model"])
+    def test_stage2_rejects_repeated_candidates(self):
+        folder = self.out / "exp3_optuna_stage1"
+        folder.mkdir()
+        candidate = dict(r=8, alpha=64, dropout=0, bleu=.61, chrf=78)
+        (folder / "top_configs.json").write_text(json.dumps([candidate, dict(candidate, bleu=.62)]))
+        with patch.object(stage2, "run_root", return_value=self.out), self.assertRaisesRegex(ValueError, "distinct"):
+            stage2.build_jobs(self.cfg)
 
     def test_offline_snapshot_keeps_weights_and_tokenizer_together(self):
         from scripts.model.base_trainer import cached_snapshot
@@ -476,14 +473,14 @@ class ExperimentTests(unittest.TestCase):
     def test_existing_later_job_stops_the_whole_batch(self):
         existing = self.out / "r16_a64_d0.0"
         existing.mkdir()
-        with patch.object(grid, "run_one_config") as run:
+        with patch.object(DataManager, "search_data") as load:
             with self.assertRaises(FileExistsError):
-                grid.train_jobs(self.cfg, [(8, 64, 0.0), (16, 64, 0.0)], self.out, self.log)
-            run.assert_not_called()
+                grid.train_and_evaluate(self.cfg, [(8, 64, 0.0), (16, 64, 0.0)], self.out, self.log)
+            load.assert_not_called()
 
     def test_legacy_time_is_not_used_as_pre_export_time(self):
         row = dict(method="ft", data_size=100, test_bleu=.6, test_chrf=78, training_time_seconds=9)
-        compare.save_report([row, dict(row, train_validation_seconds=5)], self.out, self.log)
+        compare.summarize_results([row, dict(row, train_validation_seconds=5)], self.out, self.log)
         summary = pd.read_csv(self.out / "summary.csv")
         self.assertEqual(summary.loc[0, "time_mean"], 9)
         self.assertTrue(pd.isna(summary.loc[0, "train_validation_seconds_mean"]))
@@ -502,14 +499,26 @@ class ExperimentTests(unittest.TestCase):
     def test_scaling_does_not_read_test(self):
         del self.cfg["data"]["test"]
         train, val = DataManager(self.cfg).load_train_val()
+        jobs = [(100, 42), (500, 123)]
         with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
-            args = (100, 42, self.cfg, train, val, self.out, self.log)
-            row = scaling.run_one(*args)
-            self.assert_cost_logs()
-            self.assertNotIn("test_bleu", row)
+            scaling.train_and_evaluate(self.cfg, jobs, self.out, self.log)
+            self.assert_cost_logs(training=2)
             self.trainer.generate_predictions.assert_not_called()
+            # An existing later job must stop the batch before the first training call.
             with self.assertRaises(FileExistsError):
-                scaling.run_one(*args)
+                scaling.train_and_evaluate(self.cfg, [(100, 456), jobs[1]], self.out, self.log)
+        calls = self.trainer.train.call_args_list
+        for (size, seed), call in zip(jobs, calls, strict=True):
+            train_data, val_data, settings = call.args
+            self.assertEqual(train_data, train.subset(size, seed=seed).to_list())
+            self.assertEqual(val_data, val.to_list())
+            self.assertEqual(settings["seed"], seed)
+            for key, value in self.cfg["lora"].items():
+                self.assertEqual(settings[key], value)
+            path = self.out / f"size_{size}/seed_{seed}/metrics.json"
+            row = json.loads(path.read_text())
+            self.assertEqual((row["data_size"], row["seed"]), (size, seed))
+            self.assertFalse(any(key.startswith("test_") for key in row))
         cfg = self.trainer.train.call_args.args[-1]
         cfg["fp16"] = False
         options = BaseTrainer.training_args(None, cfg)
@@ -517,44 +526,82 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(options.save_strategy, "epoch")
         self.assertEqual(options.get_warmup_steps(21), 3)
 
-    def test_grid_logs_cost_without_changing_metrics(self):
-        with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
-            row = grid.run_one_config(8, 64, 0.0, self.cfg, [], [], self.out, self.log)
-        self.assert_cost_logs()
-        self.assertNotIn("cost", row)
-        self.assertIn("training_time_seconds", row)
+    def test_grid_reuses_the_subset_and_keeps_per_job_metrics(self):
+        # Step 1: Run two configurations without a test split.
+        del self.cfg["data"]["test"]
+        self.cfg["project"]["seed"] = 123
+        self.cfg["experiment"]["gridsearch"]["train_size"] = 100
+        jobs = [(8, 64, 0.0), (16, 32, 0.2)]
+        raw = self.out / "raw_runs"
+        with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer) as trainer, \
+                patch.object(grid, "time") as clock:
+            clock.time.side_effect = [10, 17, 20, 29]
+            grid.train_and_evaluate(self.cfg, jobs, raw, self.log)
+        self.assertEqual(trainer.call_count, 2)
+        self.assert_cost_logs(training=2)
+        self.trainer.generate_predictions.assert_not_called()
+
+        # Step 2: Only the LoRA combination and output directory may vary.
+        train, val = DataManager(self.cfg).load_train_val()
+        calls = self.trainer.train.call_args_list
+        self.assertEqual(calls[0].args[0], train.subset(100, seed=123).to_list())
+        self.assertEqual(calls[0].args[1], val.to_list())
+        for (r, alpha, dropout), call, seconds in zip(jobs, calls, [7, 9], strict=True):
+            train_data, val_data, settings = call.args
+            self.assertIs(train_data, calls[0].args[0])
+            self.assertIs(val_data, calls[0].args[1])
+            self.assertEqual(settings["seed"], 123)
+            self.assertEqual(settings["warmup_ratio"], self.cfg["training"]["warmup_ratio"])
+            self.assertEqual(settings["generation_num_beams"], self.cfg["generation"]["num_beams"])
+            self.assertEqual(settings["target_modules"], self.cfg["lora"]["target_modules"])
+            config = dict(r=r, alpha=alpha, dropout=dropout)
+            self.assertEqual({key: settings[key] for key in config}, config)
+            folder = raw / f"r{r}_a{alpha}_d{dropout}"
+            self.assertEqual(settings["output_dir"], str(folder / "training"))
+            metrics = json.loads((folder / "metrics.json").read_text())
+            self.assertEqual(metrics, dict(config=config, val_metrics=dict(bleu=.61, chrf=78, loss=.7),
+                                           training_time=seconds))
+
+        # Step 3: Preserve full training-call times in the summary, separate from cost.json.
+        grid.summarize_results(self.out, jobs, None, self.log)
+        rows = json.loads((self.out / "summaries/results.json").read_text())
+        self.assertEqual({row["r"]: row["training_time_seconds"] for row in rows}, {8: 7, 16: 9})
 
     def test_grid_failures_propagate(self):
         self.trainer.train.side_effect = RuntimeError("interrupted")
         with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                grid.train_jobs(self.cfg, [(8, 64, 0.0), (16, 64, 0.0)], self.out, self.log)
+                grid.train_and_evaluate(self.cfg, [(8, 64, 0.0), (16, 64, 0.0)], self.out, self.log)
         self.trainer.train.assert_called_once()
         self.assertFalse(list(self.out.rglob("metrics.json")))
 
-    def test_stage2_stops_on_failure_and_preserves_previous_seed(self):
+    @patch.object(DataManager, "search_data", return_value=([], []))
+    def test_stage2_stops_on_failure_and_preserves_previous_seed(self, search):
         self.cfg["experiment"]["seeds"] = [42, 123, 456]
         candidate = dict(r=8, alpha=64, dropout=0, bleu=.6)
-        args = ([candidate], self.cfg, [], [], self.out, self.log)
+        jobs = [(0, candidate, i, seed) for i, seed in enumerate(self.cfg["experiment"]["seeds"])]
+        args = (self.cfg, jobs, self.out, self.log)
         success = self.trainer.train.return_value
         self.trainer.train.side_effect = [success, RuntimeError("interrupted")]
         with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                stage2.run_all(*args)
+                stage2.train_and_evaluate(*args)
+            search.assert_called_once_with(self.cfg["experiment"]["stage2"]["train_size"], self.log)
             first = self.out / "config_0_run_0" / "metrics.json"
             original = first.read_bytes()
             self.assertEqual(json.loads(original)["seed"], 42)
             self.assertFalse((self.out / "config_0_run_2").exists())
             with self.assertRaises(FileExistsError):
-                stage2.run_all(*args)
+                stage2.train_and_evaluate(*args)
             self.assertEqual(first.read_bytes(), original)
         self.assertEqual(self.trainer.train.call_count, 2)
         self.assert_cost_logs()
 
-    def test_stage2_resume_reuses_only_verified_seeds(self):
+    @patch.object(DataManager, "search_data", return_value=([], []))
+    def test_stage2_resume_reuses_only_verified_seeds(self, search):
         self.cfg["experiment"]["seeds"] = [42, 123]
         candidate = dict(r=8, alpha=64, dropout=0, bleu=.6, chrf=76)
-        args = ([candidate], self.cfg, [], [], self.out, self.log)
+        jobs = [(0, candidate, 0, 42), (0, candidate, 1, 123)]
         first = self.out / "config_0_run_0"
         training = first / "training"
         model = training / "final_model"
@@ -569,63 +616,103 @@ class ExperimentTests(unittest.TestCase):
         interrupted = self.out / "config_0_run_1"
         interrupted.mkdir()
         with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
-            rows = stage2.run_all(*args, resume=True)
+            rows = stage2.train_and_evaluate(self.cfg, jobs, self.out, self.log, resume=True)
+            search.assert_called_once()
             self.trainer.train.assert_called_once()
-            self.assertEqual(self.trainer.train.call_args.args[2]["seed"], 123)
+            settings = self.trainer.train.call_args.args[2]
+            self.assertEqual(settings["seed"], 123)
+            self.assertEqual(settings["generation_num_beams"], self.cfg["generation"]["num_beams"])
+            self.assertEqual(settings["warmup_ratio"], self.cfg["training"]["warmup_ratio"])
             self.assertEqual([r["val_bleu"] for r in rows], [.62, .61])
+            self.assertEqual(rows[0]["training_time"], record["training_time"])
+            self.assertEqual(rows[0]["model_path"], str(model))
             self.assertEqual(json.loads((first / "metrics.json").read_text()), record)
             self.assertFalse((interrupted / "metrics.json").exists())
             self.assertTrue((self.out / "config_0_run_1_retry_1/metrics.json").is_file())
-            with self.assertRaises(ValueError):
-                stage2.resume_seed(first, dict(candidate, r=16), 0, 42)
-            with self.assertRaises(ValueError):
-                stage2.resume_seed(first, candidate, 0, 456)
+            for job in [(0, dict(candidate, r=16), 0, 42), (0, candidate, 0, 456)]:
+                with self.assertRaises(ValueError):
+                    stage2.train_and_evaluate(self.cfg, [job], self.out, self.log, resume=True)
             (training / "cost.json").write_text(json.dumps(dict(cost, val_bleu=.5)))
             with self.assertRaisesRegex(ValueError, "disagree"):
-                stage2.resume_seed(first, candidate, 0, 42)
+                stage2.train_and_evaluate(self.cfg, jobs, self.out, self.log, resume=True)
+
+    def test_stage2_resume_requires_usable_adapter_weights(self):
+        candidate = dict(r=16, alpha=64, dropout=0, bleu=.61, chrf=78)
+        folder = self.out / "config_0_run_0"
+        model = folder / "training/final_model"
+        model.mkdir(parents=True)
+        args = (folder, candidate, 0, 42)
+        self.assertIsNone(stage2.check_saved_result(*args))
+        record = dict(config=candidate, seed=42, run=0, training_time=7,
+                      val_metrics=dict(bleu=.62, chrf=79, loss=.7))
+        path = folder / "metrics.json"
+        path.write_text(json.dumps(dict(record, failed=True)))
+        self.assertIsNone(stage2.check_saved_result(*args))
+
+        path.write_text(json.dumps(record))
+        cost = dict(self.cost, r=16, alpha=64, dropout=0, val_bleu=.62, val_chrf=79)
+        (folder / "training/cost.json").write_text(json.dumps(cost))
+        (model / "adapter_config.json").write_text("{}")
+        (model / "adapter_model.safetensors").touch()
+        with self.assertRaisesRegex(ValueError, "Incomplete Stage 2 export"):
+            stage2.check_saved_result(*args)
+        (model / "adapter_model.bin").write_bytes(b"mock weights")
+        self.assertEqual(stage2.check_saved_result(*args), record)
 
     def test_pruning_and_trial_export(self):
         try:
             import optuna
         except ModuleNotFoundError:
             self.skipTest("Requires optuna from Environment.yml")
-        from experiments.lora import c_optuna_stage1 as stage1
 
         def simulate(train, val, cfg, *, logger):
             self.assertIs(logger, self.log)
             cfg["fp16"] = False
             args = BaseTrainer.training_args(None, cfg)
-            self.assertEqual(args.eval_strategy, "steps")
+            self.assertEqual((args.eval_strategy, args.eval_steps), ("steps", 40))
+            self.assertEqual(args.save_strategy, "no")
+            self.assertFalse(args.load_best_model_at_end)
+            self.assertFalse(cfg["save_final_model"])
             callback = cfg["pruning_callback"]
             score = .8 if callback.trial.number == 0 else .2
             state = SimpleNamespace(global_step=args.eval_steps, max_steps=125)
             callback.on_evaluate(args, state, None, metrics={"eval_bleu": score})
+            state.global_step = state.max_steps
+            callback.on_evaluate(args, state, None, metrics={"eval_bleu": .1})
             return dict(bleu=score, chrf=75, loss=.8, cost=self.cost)
 
         self.cfg["experiment"]["num_trials"] = 2
         self.trainer.train.side_effect = simulate
-        with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
-            study = stage1.run_study(self.cfg, [], [], self.out, self.log)
+        folder = self.out / "exp3_optuna_stage1"
+        study = stage1.build_jobs(self.cfg)
+        with (patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer),
+              patch.object(DataManager, "search_data", return_value=([], [])) as search):
+            stage1.train_and_evaluate(self.cfg, study, folder, self.log)
+            search.assert_called_once_with(self.cfg["experiment"]["stage1"]["train_size"], self.log)
+        self.assertEqual(study.trials[0].intermediate_values, {40: .8})
         self.assertEqual(study.trials[1].state, optuna.trial.TrialState.PRUNED)
         self.assert_cost_logs()
-        stage1.save_report(study, self.out, self.log, 5)
-        self.assertIn("chrf", (self.out / "results.csv").read_text().splitlines()[0].split(","))
-        candidates = json.loads((self.out / "top_configs.json").read_text())
+        stage1.summarize_results(study, folder, self.log, 5)
+        self.assertIn("chrf", (folder / "results.csv").read_text().splitlines()[0].split(","))
+        candidates = json.loads((folder / "top_configs.json").read_text())
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["trials"], [0])
+        with patch.object(stage2, "run_root", return_value=self.out):
+            jobs = stage2.build_jobs(self.cfg)
+        self.assertEqual(jobs, [(0, candidates[0], i, seed) for i, seed in enumerate(self.cfg["experiment"]["seeds"])])
 
     def test_optuna_stops_on_failure_without_publishing_candidates(self):
         try:
             import optuna  # noqa: F401
         except ModuleNotFoundError:
             self.skipTest("Requires optuna from Environment.yml")
-        from experiments.lora import c_optuna_stage1 as stage1
 
         self.cfg["experiment"]["num_trials"] = 2
         self.trainer.train.side_effect = [self.trainer.train.return_value, RuntimeError("interrupted")]
-        with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
+        with (patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer),
+              patch.object(DataManager, "search_data", return_value=([], []))):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                stage1.run_study(self.cfg, [], [], self.out, self.log)
+                stage1.train_and_evaluate(self.cfg, stage1.build_jobs(self.cfg), self.out, self.log)
         self.assertTrue((self.out / "trial_0/result.json").is_file())
         self.assertFalse((self.out / "top_configs.json").exists())
 
@@ -633,7 +720,7 @@ class ExperimentTests(unittest.TestCase):
         rows = [dict(config_id=0, seed=42, val_bleu=.61, val_chrf=78, val_loss=.7),
                 dict(config_id=0, seed=123, failed=True)]
         with self.assertRaises(ValueError):
-            stage2.save_report(rows, self.out, self.log, [42, 123], 1)
+            stage2.summarize_results(rows, self.out, self.log, [42, 123], 1)
         self.assertTrue((self.out / "summary.csv").exists())
         self.assertFalse((self.out / "best_config.json").exists())
 
@@ -642,23 +729,65 @@ class ExperimentTests(unittest.TestCase):
         folder.mkdir()
         with patch.object(final, "run_root", return_value=self.out):
             with self.assertRaises(FileNotFoundError):
-                final.load_best_config(self.cfg, None, None, None, self.log)
+                final.load_lora(self.cfg)
             rows = [dict(config_id=i, r=r, alpha=64, dropout=0, seed=s, val_bleu=b,
                          val_chrf=78, val_loss=.7, training_time=1, model_path="")
                     for i, (r, b) in enumerate([(8, .61001), (16, .61002)]) for s in (42, 123)]
-            stage2.save_report(rows, folder, self.log, [42, 123], 2)
-            self.assertEqual(final.load_best_config(self.cfg, None, None, None, self.log), (16, 64, 0))
-            self.assertEqual(final.load_best_config(self.cfg, 32, 32, .1, self.log), (32, 32, .1))
-            with self.assertRaises(ValueError):
-                final.load_best_config(self.cfg, 8, None, None, self.log)
+            stage2.summarize_results(rows, folder, self.log, [42, 123], 2)
+            self.assertEqual(final.load_lora(self.cfg), dict(r=16, alpha=64, dropout=0))
+            self.assertEqual(final.load_lora(self.cfg, 32, 32, .1), dict(r=32, alpha=32, dropout=.1))
+            for params in [(8,), (0, 64, 0), (8, 64, 1)]:
+                with self.subTest(params=params), self.assertRaises(ValueError):
+                    final.load_lora(self.cfg, *params)
+
+    def test_final_main_uses_one_winner_and_one_dataset_for_all_seeds(self):
+        stage = self.out / "exp4_optuna_stage2"
+        stage.mkdir()
+        lora = dict(r=8, alpha=64, dropout=0)
+        (stage / "best_config.json").write_text(json.dumps(dict(lora, val_bleu_mean=.61)))
+        ds = TranslationDataset([TranslationSample("source", "ref")])
+        seeds = self.cfg["experiment"]["seeds"] = [456, 42, 123]
+        with (patch("sys.argv", ["d_final_eval.py"]),
+              patch.object(final, "read_config", return_value=self.cfg),
+              patch.object(final, "run_root", return_value=self.out),
+              patch.object(final, "prepare_report", return_value=self.out),
+              patch.object(final, "get_logger", return_value=self.log),
+              patch.object(DataManager, "load_splits", return_value=(ds, ds, ds)) as load,
+              patch.object(final, "BaseEvaluator") as evaluator,
+              patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer) as trainer):
+            evaluator.return_value.evaluate_all.return_value = dict(bleu=.62, chrf=79, comet=.8)
+            final.main()
+
+        load.assert_called_once_with(include_test=True)
+        evaluator.assert_called_once_with(use_comet=True)
+        self.assertEqual(trainer.call_count, len(seeds))
+        settings = [call.args[2] for call in self.trainer.train.call_args_list]
+        self.assertEqual([s["seed"] for s in settings], seeds)
+        for s in settings:
+            self.assertEqual({key: s[key] for key in lora}, lora)
+        rows = json.loads((self.out / "all_results.json").read_text())
+        self.assertEqual([row["seed"] for row in rows], seeds)
+        for row in rows:
+            folder = self.out / f"seed_{row['seed']}"
+            self.assertEqual(json.loads((folder / "results.json").read_text()), row)
+            cost = json.loads((folder / "evaluation/cost.json").read_text())
+            self.assertEqual(cost["scope"], "test_generation_metrics_and_prediction_save")
+            self.assertEqual(cost["test_comet"], .8)
+        self.assert_cost_logs(training=3, evaluation=3)
 
     def test_missing_comet_does_not_discard_predictions(self):
         evaluator = Mock()
         evaluator.evaluate_all.return_value = dict(bleu=.62, chrf=79, comet=None)
+        ds = TranslationDataset([TranslationSample("s", "r")])
+        data = (ds.to_list(), ds.to_list(), ds, final.get_texts(ds))
+        lora = final.load_lora(self.cfg, 8, 64, 0)
         with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
-            test = TranslationDataset([TranslationSample("s", "r")])
-            data = ([], [], test, final.get_texts(test))
-            row = final.run_one_seed(42, (8, 64, 0), self.cfg, data, evaluator, self.out, self.log)
+            row = final.train_and_evaluate(self.cfg, lora, 42, data, evaluator, self.out, self.log)
+        settings = self.trainer.train.call_args.args[2]
+        self.assertEqual(settings["seed"], 42)
+        self.assertEqual(settings["save_total_limit"], 2)
+        self.assertEqual(settings["generation_num_beams"], self.cfg["generation"]["num_beams"])
+        self.assertEqual(settings["warmup_ratio"], self.cfg["training"]["warmup_ratio"])
         evaluator.evaluate_all.assert_called_once_with(["s"], ["prediction"], ["r"])
         self.assertEqual(row["test_bleu"], .62)
         self.assert_cost_logs(evaluation=1)
@@ -670,19 +799,143 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(cost["test_bleu"], .62)
 
     def test_method_comparison(self):
+        self.cfg["experiment"]["seeds"] = [42]
+        train = TranslationDataset([TranslationSample(str(i), str(i)) for i in range(1001)])
+        ds = TranslationDataset([TranslationSample("s", "t")])
+        raw = self.out / "exp6_method_comparison/raw_runs"
+        with (patch("sys.argv", ["compare", "--method", "all"]),
+              patch.object(compare, "run_root", return_value=self.out),
+              patch.object(compare, "read_config", return_value=self.cfg),
+              patch.object(compare, "prepare_report", return_value=self.out),
+              patch.object(compare, "get_logger", return_value=self.log),
+              patch.object(DataManager, "load_splits", return_value=(train, ds, ds)) as load,
+              patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer) as lora,
+              patch("scripts.model.full_trainer.FullTrainer.from_config", return_value=self.trainer) as ft,
+              patch.object(compare, "BaseEvaluator") as create):
+            create.return_value.evaluate_all.return_value = dict(bleu=.6, chrf=77)
+            compare.main()
+        load.assert_called_once_with(include_test=True)
+        create.assert_called_once_with(use_comet=False)
+        self.assertEqual((lora.call_count, ft.call_count), (2, 2))
+        calls = self.trainer.train.call_args_list
+        self.assertEqual([len(c.args[0]) for c in calls], [1000, 1001, 1000, 1001])
+        for left, right in zip(calls[:2], calls[2:], strict=True):
+            self.assertEqual(left.args[:2], right.args[:2])
+            self.assertEqual(left.args[2]["seed"], right.args[2]["seed"])
+
+        rows = json.loads((self.out / "comparison_results.json").read_text())
+        self.assertEqual([r["method"] for r in rows], ["lora", "lora", "ft", "ft"])
+        self.assertEqual(rows[0]["lora"], self.cfg["lora"])
+        self.assertIsNone(rows[2]["lora"])
+        self.assert_cost_logs(training=4, evaluation=4)
+        self.assertCountEqual(compare.load_paired_results(raw, [42]), rows)
+        summary = pd.read_csv(self.out / "summary.csv")
+        self.assertEqual(summary["train_validation_seconds_mean"].tolist(), [5] * 4)
+        self.assertIn("time_mean", summary)
+        for folder in compare.build_jobs(1001, [42]).values():
+            cost = json.loads((raw / folder / "evaluation/cost.json").read_text())
+            self.assertEqual(cost["scope"], "test_generation_and_metrics")
+            self.assertFalse(cost["use_comet"])
+            self.assertEqual(cost["test_bleu"], .6)
+
+    def mock_training_export(self, train, val, settings):
+        """Create the same small completion records as the trainer, without weights."""
+        folder = Path(settings["output_dir"])
+        folder.mkdir(parents=True)
+        cost = dict(self.cost, train_samples=len(train), validation_samples=len(val),
+                    final_export=settings["save_final_model"], val_bleu=.61, val_chrf=78, gpu_name=None)
+        for key in ("seed", "fp16", "learning_rate", "r", "alpha", "dropout", "target_modules"):
+            if key in settings:
+                cost[key] = settings[key]
+        (folder / "cost.json").write_text(json.dumps(cost))
+        if cost["final_export"]:
+            model = folder / "final_model"
+            model.mkdir()
+            (model / "adapter_config.json").write_text("{}")
+            (model / "adapter_model.bin").write_bytes(b"mock weights")
+        return dict(self.trainer.train.return_value, cost=cost)
+
+    def test_final_resume_checks_predictions_and_allows_missing_comet(self):
+        ds = TranslationDataset([TranslationSample("source", "ref")])
+        data = (ds.to_list(), ds.to_list(), ds, final.get_texts(ds))
+        evaluator = Mock()
+        evaluator.evaluate_all.return_value = dict(bleu=.62, chrf=79, comet=None)
+        self.trainer.train.side_effect = self.mock_training_export
+        lora = final.load_lora(self.cfg, 8, 64, 0)
+        args = (self.cfg, lora, 42, data, evaluator, self.out, self.log)
+        interrupted = self.out / "seed_42"
+        interrupted.mkdir()
+        (interrupted / "test_predictions.json").write_text("partial")
+        with patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer):
+            row = final.train_and_evaluate(*args, resume=True)
+            self.assertEqual(final.train_and_evaluate(*args, resume=True), row)
+            with self.assertRaises(ValueError):
+                final.train_and_evaluate(self.cfg, dict(lora, r=16), 42, data, evaluator,
+                                         self.out, self.log, resume=True)
+            self.assertEqual((interrupted / "test_predictions.json").read_text(), "partial")
+            retry = self.out / "seed_42_retry_1"
+            saved = retry / "results.json"
+            saved.write_text(json.dumps(dict(row, comet_status="ok")))
+            with self.assertRaisesRegex(ValueError, "COMET"):
+                final.train_and_evaluate(*args, resume=True)
+            saved.write_text(json.dumps(row))
+            predictions = retry / "test_predictions.json"
+            predictions.write_text(json.dumps([dict(source="wrong", prediction="text", reference="ref")]))
+            with self.assertRaisesRegex(ValueError, "test split"):
+                final.train_and_evaluate(*args, resume=True)
+            predictions.write_text("[]")
+            with self.assertRaises(ValueError):
+                final.train_and_evaluate(*args, resume=True)
+        self.trainer.train.assert_called_once()
+
+    def test_final_log_counts_only_available_scores(self):
+        row = dict(seed=42, test_bleu=.6, test_chrf=78, test_comet=None)
+        for n in range(3):
+            folder = self.out / str(n)
+            folder.mkdir()
+            rows = [dict(row, seed=i, test_comet=.8 if i < n else None) for i in range(3)]
+            final.summarize_results(rows, folder, self.log)
+            calls = [c.args for c in self.log.info.call_args_list if "COMET:" in c.args]
+            message = calls[-1][0] % calls[-1][1:]
+            self.assertIn(f"(n={n})", message)
+            self.assertNotIn("nan", message)
+            self.assertEqual(json.loads((folder / "all_results.json").read_text()), rows)
+
+    def test_comparison_resume_preserves_partial_ft_and_pairs_once(self):
+        import importlib
+        report = importlib.import_module("analysis.lora.06_quality_cost")
+        ds = TranslationDataset([TranslationSample("source", "ref")])
+        raw = self.out / "exp6_method_comparison/raw_runs"
         evaluator = Mock()
         evaluator.evaluate_all.return_value = dict(bleu=.6, chrf=77)
-        ds = TranslationDataset([TranslationSample("s", "t")])
-        with patch.object(compare, "get_trainer", return_value=self.trainer):
-            rows = compare.run_all(["lora", "ft"], [1], [42], self.cfg, ds, ds, ds,
-                                   evaluator, self.out, self.log)
-        self.assertEqual(rows[0]["lora"], self.cfg["lora"])
-        self.assert_cost_logs(training=2, evaluation=2)
-        self.assertIsNone(rows[1]["lora"])
-        saved = compare.load_paired_results(self.out, [42])
-        self.assertEqual(len(saved), 2)
-        compare.save_report(saved, self.out, self.log)
-        summary = pd.read_csv(self.out / "summary.csv")
-        self.assertEqual(summary["train_validation_seconds_mean"].tolist(), [5, 5])
-        self.assertIn("time_mean", summary)
-        self.assertEqual(len(list(self.out.glob("*/size*/evaluation/cost.json"))), 2)
+        self.trainer.train.side_effect = self.mock_training_export
+        data = (ds, ds.to_list(), ds)
+        lora, ft = [(self.cfg, job, data, evaluator, raw / folder, self.log)
+                    for job, folder in compare.build_jobs(len(ds), [42]).items()]
+        with (patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer),
+              patch("scripts.model.full_trainer.FullTrainer.from_config", return_value=self.trainer)):
+            row = compare.train_and_evaluate(*lora)
+            path = raw / "lora/sizefull_seed42/metrics.json"
+            original = path.read_bytes()
+            with patch.object(compare, "write_json", side_effect=RuntimeError("stopped")):
+                with self.assertRaisesRegex(RuntimeError, "stopped"):
+                    compare.train_and_evaluate(*ft)
+            self.assertEqual(compare.train_and_evaluate(*lora, resume=True), row)
+            retried = compare.train_and_evaluate(*ft, resume=True)
+            self.assertEqual(compare.train_and_evaluate(*ft, resume=True), retried)
+            self.assertEqual(self.trainer.train.call_count, 3)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse((raw / "ft/sizefull_seed42/metrics.json").exists())
+            self.assertTrue((raw / "ft/sizefull_seed42_retry_1/metrics.json").is_file())
+            self.assertCountEqual(compare.load_paired_results(raw, [42]), [row, retried])
+            costs = report.collect(self.out)
+            self.assertEqual(sum(r["status"] == "retried" for r in costs), 1)
+            self.assertEqual(len(list(report.comparison(costs))), 2)
+            for change, error in [
+                (dict(val_bleu=.5), "disagree"),
+                (dict(method="ft"), "settings changed"),
+                (dict(training_time_seconds=-1), "invalid training time"),
+            ]:
+                path.write_text(json.dumps(dict(row, **change)))
+                with self.subTest(change=change), self.assertRaisesRegex(ValueError, error):
+                    compare.train_and_evaluate(*lora, resume=True)

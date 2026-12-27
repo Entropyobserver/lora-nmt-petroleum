@@ -9,7 +9,7 @@ from pathlib import Path
 from statistics import mean
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.experiment import read_json, run_root
+from scripts.experiment import job_attempt, read_json, run_root
 
 
 def read_record(path, time_key, status):
@@ -63,6 +63,9 @@ def collect(root):
         }.get(experiment, "metrics.json")
         if status == "completed" and not (run / result_file).is_file():
             status = "missing_result"
+        # Count time spent on interrupted attempts, but never score them as new seeds.
+        if testing and job_attempt(run)[1].exists():
+            status = "retried"
         rows.append({
             "experiment": experiment, "method": method, "run": relative.as_posix(),
             "status": status, **{k: train.get(k) for k in (

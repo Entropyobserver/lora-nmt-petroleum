@@ -3,6 +3,7 @@
 import argparse
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -60,9 +61,11 @@ def get_logger(output_dir: Path, log_file: str = "experiment.log") -> logging.Lo
 
 
 # Step 3: Save results in the new run folder.
-def write_json(path: Path, data) -> None:
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(data, file, indent=2)
+def write_json(path: Path, data, *, mode="w", **options) -> None:
+    # Serialize first so a rejected value cannot leave an empty result file.
+    body = json.dumps(data, indent=2, **options)
+    with path.open(mode, encoding="utf-8") as file:
+        file.write(body)
 
 
 def save_run_table(results, output_dir: Path, name="results", *, columns=None) -> pd.DataFrame:
@@ -122,6 +125,18 @@ def metrics_files(folder: Path, pattern: str) -> list[Path]:
     return sorted(nested or flat)
 
 
+# Optuna: use the same configuration identity in both stages and the same rule in plots.
+def lora_key(row: dict) -> tuple:
+    """Treat floating-point variants of the same dropout step as one setting."""
+    return row["r"], row["alpha"], round(row["dropout"], 10)
+
+
+def dominates(left, right) -> bool:
+    """Prefer a BLEU/chrF pair only if it improves one score without lowering the other."""
+    return (left[0] >= right[0] and left[1] >= right[1]
+            and (left[0] > right[0] or left[1] > right[1]))
+
+
 # Shared checks for LoRA and PEFT.
 def run_root(cfg: dict | None = None, project: Path = ROOT) -> Path:
     """Resolve the same batch for training, evaluation and plots."""
@@ -158,6 +173,86 @@ def check_run_dirs(paths) -> None:
         if path.exists():
             raise FileExistsError(path)
         seen.add(path)
+
+
+# LoRA experiments 4-6: resume whole jobs, never optimizer steps.
+def prepare_report(cfg, name, reports, *, resume, method=None):
+    """Allow an interrupted experiment to continue, but never replace a report."""
+    folder = run_root(cfg) / name
+    if resume and folder.exists() and not (folder.parent / "config.json").is_file():
+        raise FileNotFoundError(f"Cannot verify the original configuration: {folder}")
+    folder = experiment_dir(cfg, name, shared=resume or method is not None)
+    if method is not None:
+        folder = folder / method
+        folder.mkdir(exist_ok=resume)
+    check_run_dirs(folder / filename for filename in reports)
+    return folder
+
+
+def job_attempt(folder: Path) -> tuple[Path, Path]:
+    """Return the original job path and the next retry path for this attempt."""
+    name, _, suffix = folder.name.rpartition("_retry_")
+    if not suffix.isdecimal() or not name or suffix.startswith("0"):
+        name, suffix = folder.name, "0"
+    return folder.with_name(name), folder.with_name(f"{name}_retry_{int(suffix) + 1}")
+
+
+def resume_job(folder: Path, filename: str, settings: dict, sizes: tuple) -> tuple[Path, dict | None]:
+    """Keep unfinished work intact and never reuse a job with conflicting records."""
+    while folder.exists():
+        _, retry = job_attempt(folder)
+        path = folder / filename
+        if path.is_file() and (folder / "evaluation/cost.json").is_file():
+            saved = read_json(path)
+            if not saved.get("failed"):
+                if retry.exists():
+                    raise ValueError(f"Unexpected retry after a completed job: {folder}")
+                check_phase_costs(folder, saved, settings, sizes)
+                return folder, saved
+        folder = retry
+    return folder, None
+
+
+def check_phase_costs(folder, saved, settings, sizes):
+    """Verify both phase records against the requested job and its scores."""
+    from scripts.evaluation.base_evaluator import check_scores
+
+    # Step 1: Match the validation scores and training settings.
+    check_scores(saved, "val_", loss=True)
+    train, val, test = sizes
+    costs = read_json(folder / "training/cost.json")
+    expected = {key: settings[key] for key in (
+        "seed", "learning_rate", "fp16", "r", "alpha", "dropout", "target_modules"
+    ) if key in settings}
+    expected.update(status="completed", train_samples=train, validation_samples=val,
+                    final_export=settings["save_final_model"],
+                    val_bleu=saved["val_bleu"], val_chrf=saved["val_chrf"])
+    if "train_validation_seconds" in saved:
+        expected["train_validation_seconds"] = saved["train_validation_seconds"]
+    if saved["seed"] != settings["seed"] or any(costs.get(k) != v for k, v in expected.items()):
+        raise ValueError(f"Training settings, costs and scores disagree: {folder}")
+
+    # Step 2: Match test scores and split size without scoring translations again.
+    check_scores(saved, "test_")
+    scores = read_json(folder / "evaluation/cost.json")
+    if (scores["status"] != "completed" or scores["seed"] != saved["seed"]
+            or scores["sample_count"] != test or scores["test_bleu"] != saved["test_bleu"]
+            or scores["test_chrf"] != saved["test_chrf"]
+            or scores["use_comet"] != (saved.get("test_comet") is not None)
+            or scores.get("test_comet") != saved.get("test_comet")):
+        raise ValueError(f"Test costs and scores disagree: {folder}")
+    for seconds in (costs["training_wall_seconds"], costs["train_validation_seconds"],
+                    scores["evaluation_wall_seconds"]):
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError(f"Invalid phase time: {folder}")
+
+    # Step 3: Full fine-tuning has no final export. LoRA must have usable weights.
+    if settings["save_final_model"]:
+        model = folder / "training/final_model"
+        weights = [model / "adapter_model.safetensors", model / "adapter_model.bin"]
+        if not (model / "adapter_config.json").is_file() or not any(
+                path.is_file() and path.stat().st_size for path in weights):
+            raise ValueError(f"Incomplete LoRA export: {folder}")
 
 
 def require_complete(actual, expected) -> None:

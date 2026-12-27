@@ -12,5 +12,5 @@
 set -e
 source "${SLURM_SUBMIT_DIR:-$PWD}/ci/smoke.sh"
 
-# Step 2: Evaluate the Stage 2 winner across seeds.
-python "$PROJECT_ROOT/experiments/lora/d_final_eval.py"
+# Step 2: Optionally pass --resume after an interrupted job.
+python "$PROJECT_ROOT/experiments/lora/d_final_eval.py" "$@"

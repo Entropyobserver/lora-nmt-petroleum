@@ -246,7 +246,8 @@ sbatch experiments/lora/d_final_eval.sh
 
 Requires the Stage 2 winner or explicit `--r --alpha --dropout` together.
 Reports BLEU (0 to 1), chrF (word order 0, not chrF++) and optional COMET.
-Missing COMET is recorded as null.
+Missing COMET is recorded as null. The log shows the number of available
+seeds for each metric; a single score has no sample standard deviation.
 
 ### E. LoRA vs Full Fine-Tuning
 
@@ -278,8 +279,16 @@ LoRA:    5e-4, fp16
 Full FT: 5e-5, fp32
 ```
 
-Full fine-tuning is run in fp32 for numerical stability; LoRA uses fp16 for
-efficiency.
+Full FT checkpoints keep the weights needed to restore the best validation
+model, without optimizer or scheduler state. This reduces disk writes, so
+checkpoint time can differ from earlier runs.
+
+For D and E, wait until the interrupted job stops, then add `--resume` to
+the same Python or Slurm command (for example, `sbatch experiments/lora/e_ft.sh --resume`).
+Keep the same code, data and settings. Verified jobs are reused. An interrupted
+seed restarts from scratch in a new `_retry_1` directory. Conflicting records
+or existing report files stop the run. Retry costs remain in the measured
+totals, but only the completed attempt counts in the comparison.
 
 ## Computational Cost
 

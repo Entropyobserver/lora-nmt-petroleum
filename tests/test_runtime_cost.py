@@ -73,6 +73,8 @@ class CostTests(unittest.TestCase):
             result = self.runner.train([{}] * 1000, [{"target": "reference"}], self.cfg)
             self.assertEqual(result["cost"], json.loads((self.job / "training/cost.json").read_text()))
             self.assertEqual(result["cost"]["learning_rate"], self.trainer.args.learning_rate)
+            self.assertEqual(result["cost"]["backbone_dtype"], "torch.float32")
+            self.assertEqual(result["cost"]["trainable_dtypes"], ["torch.float32"])
             with self.assertLogs("cost", level="INFO") as logs:
                 runtime_cost.log_cost(logging.getLogger("cost"), result["cost"])
             self.assertIn("Training + validation: 5.00 s | including final save: 7.00 s", logs.output[0])
@@ -99,6 +101,14 @@ class CostTests(unittest.TestCase):
         self.assertIsNone(row["training_peak_mib"])
         self.assertEqual(list(report.comparison(rows))[0]["mean_test_chrf"], 79)
         self.assertEqual(report.summarize(rows)[0]["completed"], 1)
+
+    def test_cost_distinguishes_frozen_weights_from_trainable_parameters(self):
+        backbone = torch.nn.Embedding(8, 4).half().requires_grad_(False)
+        model = torch.nn.Sequential(backbone, torch.nn.Linear(4, 2))
+        model.get_input_embeddings = lambda: backbone
+        cost = runtime_cost.start_cost(model)
+        self.assertEqual(cost["backbone_dtype"], "torch.float16")
+        self.assertEqual(cost["trainable_dtypes"], ["torch.float32"])
 
     def test_cuda_peak_is_max_and_duration_is_sum(self):
         path = self.root / "exp1_data_scaling"

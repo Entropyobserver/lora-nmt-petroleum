@@ -9,9 +9,7 @@ from sklearn.ensemble import RandomForestRegressor
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.experiment import read_json, run_root
-
-from experiments.lora.c_optuna_stage1 import dominates
+from scripts.experiment import dominates, read_json, run_root
 
 OUTPUTS = run_root()
 DEFAULT_INPUT_FILE = OUTPUTS / "exp3_optuna_stage1" / "results.csv"

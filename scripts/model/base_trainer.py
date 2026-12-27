@@ -117,6 +117,22 @@ def training_defaults(cfg: dict, run_dir: Path, seed: int) -> dict:
     return settings
 
 
+def comparison_settings(cfg: dict, method: str, seed: int, run_dir: Path) -> dict:
+    """Use the same LoRA and full fine-tuning settings in Experiment 6 and GPU checks."""
+    settings = training_defaults(cfg, run_dir, seed)
+    if method == "lora":
+        settings.update(cfg["lora"])
+    elif method == "ft":
+        # Keep the best weights for evaluation, but omit optimizer and scheduler state.
+        settings.update(
+            learning_rate=cfg["training"]["ft_lr"], fp16=False,
+            save_only_model=True, save_final_model=False,
+        )
+    else:
+        raise ValueError(f"Unknown method: {method}")
+    return settings
+
+
 class BaseTrainer(ABC):
     """Subclasses choose which weights to train. The experiment selects the schedule."""
 
@@ -246,6 +262,7 @@ class BaseTrainer(ABC):
             save_strategy=save_strategy,
             save_steps=config.get("save_steps", 500),
             save_total_limit=config.get("save_total_limit", 2),
+            save_only_model=config.get("save_only_model", False),
             load_best_model_at_end=save_strategy != "no",
             logging_steps=config.get("logging_steps", 50),
             remove_unused_columns=False,
@@ -324,25 +341,25 @@ class BaseTrainer(ABC):
             "learning_rate": trainer.args.learning_rate,
             **{key: config[key] for key in method_keys if key in config},
         }
+        # Only Optuna trials can be pruned. Other failures propagate unchanged.
+        pruning_errors = ()
         if "pruning_callback" in config:
             from optuna import TrialPruned
 
-            cost = start_cost(model)
-            try:
-                trainer.train()
-            except TrialPruned:
-                # Account for the work, then let Optuna mark the trial as pruned.
-                pruned_cost = finish_cost(
-                    cost, output_dir / "pruned_cost.json", status="pruned",
-                    scope="training_until_pruned", time_key="training_wall_seconds",
-                    steps=trainer.state.global_step, **details,
-                )
-                if logger is not None:
-                    log_cost(logger, pruned_cost)
-                raise
-        else:
-            cost = start_cost(model)
+            pruning_errors = (TrialPruned,)
+
+        cost = start_cost(model)
+        try:
             trainer.train()
+        except pruning_errors:
+            pruned_cost = finish_cost(
+                cost, output_dir / "pruned_cost.json", status="pruned",
+                scope="training_until_pruned", time_key="training_wall_seconds",
+                steps=trainer.state.global_step, **details,
+            )
+            if logger is not None:
+                log_cost(logger, pruned_cost)
+            raise
 
         # Step 6: Score the restored best checkpoint (the last step for Stage 1).
         eval_result = trainer.evaluate()

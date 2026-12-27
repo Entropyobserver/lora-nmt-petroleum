@@ -23,10 +23,14 @@ def start_cost(model=None):
     """Start one phase. Only the training phase needs model parameter counts."""
     import torch
 
-    # Step 1: Count parameters before measuring elapsed time.
+    # Step 1: Read stored weights before timing. AMP does not tell us their dtype.
     state = {"device": "cpu", "gpu_name": None}
     if model is not None:
         state["trainable_parameters"], state["total_parameters"] = count_parameters(model)
+        # A prefix or adapter can have a different dtype from the backbone embeddings.
+        embedding = model.get_input_embeddings() if hasattr(model, "get_input_embeddings") else model
+        state["backbone_dtype"] = str(embedding.weight.dtype)
+        state["trainable_dtypes"] = sorted({str(p.dtype) for p in model.parameters() if p.requires_grad})
 
     # Step 2: Finish earlier GPU work before resetting the peak for this phase.
     if torch.cuda.is_available() and torch.cuda.device_count() > 0:

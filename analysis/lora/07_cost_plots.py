@@ -53,7 +53,7 @@ def datasets(args):
         sixth = sixth.rename(columns={"data_size": "train_samples", "training_time_seconds": "seconds"})
         return first, sixth
     data = pd.read_csv(args.quality_cost)
-    data = data[data.experiment.isin([SCALING, COMPARISON])].copy()
+    data = data[data.experiment.isin([SCALING, COMPARISON]) & data.status.ne("retried")].copy()
     if data.empty or not data.status.eq("completed").all():
         raise ValueError("Expected complete measurements for experiment 1 or 6")
     data["seconds"] = data["train_validation_seconds"]
