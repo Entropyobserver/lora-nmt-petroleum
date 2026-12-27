@@ -42,7 +42,44 @@ git push entropy-petroleum HEAD:refs/heads/codex/pelle-ci
 Check both jobs for this exact commit in GitHub Actions. A pull request
 or a manual workflow run does not authorize a release.
 
-## Deploy from the local terminal
+## Switch an existing Pelle archive to Git
+
+Run once in Xshell on the Pelle login node. Do not start jobs during the
+switch. Start from the parent directory, not inside the old checkout.
+
+```bash
+cd /gorilla/proj/uppmax2026-1-123/uppmax2026-1-123/private/yaxj1
+(
+  set -e
+  git clone --sparse --single-branch -b codex/pelle-ci https://github.com/Entropyobserver/lora-nmt-petroleum.git mt_oil_no.next
+  git -C mt_oil_no.next sparse-checkout set analysis ci experiments scripts tests data/final_splits_npd
+  conda_envs/mt26/bin/python -B mt_oil_no.next/ci/pelle.py --migrate
+  git -C mt_oil_no status -sb
+)
+```
+
+The migration checks the queue, GitHub push CI, result directories and old
+archive contents. It keeps the old directory in `mt_oil_no_backup_*/mt_oil_no`.
+If a check fails, inspect the message and the staging directory before retrying.
+It does not submit jobs. The local `REVISION` marker contains `git`; the
+experiment records the current commit from Git instead of a fixed archive ID.
+
+For later updates, **between batches only**, check the queue and wait for
+the branch's push checks to pass. Plain Git does not check Slurm or Actions.
+Do not pull while jobs depend on this directory, including pending jobs.
+
+```bash
+cd /gorilla/proj/uppmax2026-1-123/uppmax2026-1-123/private/yaxj1/mt_oil_no
+squeue --me
+# Only when safe:
+git pull
+git rev-parse HEAD
+```
+
+The checkout tracks `origin/codex/pelle-ci` with fast-forward-only pulls.
+The repository's historical `outputs/` stays outside the sparse checkout.
+
+## Alternative: install an archive on an empty target
 
 After the push check passes, run the following from the same commit using
 Python 3.10+ and OpenSSH. The deployment uses the public GitHub API and the
@@ -66,7 +103,7 @@ directory as a backup before installing another commit. Do not move
 Under the private storage root, the layout after training is:
 
 ```text
-mt_oil_no/                         # code and REVISION (Git commit)
+mt_oil_no/                         # code and REVISION (git or archive SHA)
 mt_oil_no_runs/lora/run_01/        # LoRA experiments 1-6
 mt_oil_no_runs/peft/run_01/        # PEFT stages A-F
 mt_oil_no_runs/slurm_logs/         # Slurm output by job ID
@@ -124,4 +161,4 @@ nonempty weight files or all listed shards, not the contents of the weights
 or GPU compatibility. The selected path is printed in the job log.
 Submit GPU jobs manually from that same directory using the main README.
 Keep dependent stages in the same release so that they share outputs.
-Check `REVISION` before continuing a batch.
+Check `git rev-parse HEAD` (or the archive SHA in `REVISION`) before continuing a batch.

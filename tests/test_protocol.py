@@ -635,6 +635,22 @@ class ProtocolTests(unittest.TestCase):
                 experiment_dir(cfg, "exp2", project=project)
             self.assertFalse((root / "exp2").exists())
 
+    def test_pelle_git_pull_cannot_mix_commits(self):
+        with tempfile.TemporaryDirectory() as work:
+            project = Path(work).resolve() / "mt_oil_no"
+            project.mkdir()
+            (project / "REVISION").write_text("git\n")
+            results = project.parent / "mt_oil_no_runs/lora"
+            results.mkdir(parents=True)
+            cfg = dict(paths=dict(output_dir="outputs/lora/runs/run_01"))
+            with patch("scripts.experiment.subprocess.check_output", side_effect=["a" * 40, "b" * 40]):
+                root = experiment_dir(cfg, project=project)
+                self.assertEqual(root, results / "run_01")
+                with self.assertRaisesRegex(RuntimeError, "release changed"):
+                    experiment_dir(cfg, "exp2", project=project)
+            self.assertEqual(json.loads((root / "config.json").read_text())["release_commit"], "a" * 40)
+            self.assertFalse((root / "exp2").exists())
+
     def test_pelle_private_inputs_use_one_source(self):
         with tempfile.TemporaryDirectory() as work:
             base = Path(work)

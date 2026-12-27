@@ -129,7 +129,9 @@ trial outcome and does not stop the search.
 
 On Pelle, work from `private/yaxj1/mt_oil_no/`. Slurm opens logs in
 `../mt_oil_no_runs/slurm_logs/` before the scripts start. See the
-[deployment guide](ci/README.md) for directory setup and checks.
+[deployment guide](ci/README.md) for the one-time Git migration and checks.
+After migration, use `git pull` only between batches, with green CI and no
+pending or running jobs using this checkout.
 
 ### A. Data Scaling
 

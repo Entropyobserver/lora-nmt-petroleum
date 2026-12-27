@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import os
+import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -28,10 +29,13 @@ def read_json(path: Path):
 def experiment_dir(cfg: dict, name: str = "", *, shared: bool = False, project: Path = ROOT) -> Path:
     root = run_root(cfg, project)
     root.mkdir(parents=True, exist_ok=True)
-    # A new release must not resume jobs trained with another commit.
+    # REVISION marks Pelle. Git checkouts must follow HEAD after each pull.
     revision = project / "REVISION"
     if revision.is_file():
-        cfg = dict(cfg, release_commit=revision.read_text(encoding="utf-8").strip())
+        commit = revision.read_text(encoding="utf-8").strip()
+        if commit == "git":
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project, text=True).strip()
+        cfg = dict(cfg, release_commit=commit)
     _save_or_check_config(root / "config.json", cfg)
     if not name:
         return root
