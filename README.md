@@ -40,7 +40,7 @@ mt_oil_no/
 |   |-- experiment.py                   # Run directories, logs and job options
 |   |-- runtime_cost.py                 # Time, memory and parameter counts
 |   |-- data/                           # dataset and DataManager utilities
-|   |-- evaluation/                     # BLEU, chrF, optional COMET evaluation
+|   |-- evaluation/                     # BLEU, chrF, chrF++, optional COMET
 |   `-- model/                          # Shared training loop and method setup
 |-- analysis/                           # lora/ and peft/ reports
 |-- tests/                              # CPU regression checks
@@ -121,6 +121,16 @@ generation:
   max_length: 128
   num_beams: 5
 ```
+
+## Translation scores
+
+LoRA and PEFT score each translation once per metric, using the same references.
+`chrf` uses character n-grams only (word order 0); `chrf_pp` adds word unigrams
+and bigrams (word order 2). Both use a 0 to 100 scale. Older results without
+`chrf_pp` remain readable; a missing score is not zero.
+
+Only BLEU controls early stopping, pruning and winner selection. The Optuna
+shortlist still uses BLEU and the original chrF, not chrF++.
 
 ## LoRA Experiments
 
@@ -245,7 +255,7 @@ sbatch experiments/lora/d_final_eval.sh
 ```
 
 Requires the Stage 2 winner or explicit `--r --alpha --dropout` together.
-Reports BLEU (0 to 1), chrF (word order 0, not chrF++) and optional COMET.
+Reports BLEU (0 to 1), chrF, chrF++ (both 0 to 100) and optional COMET.
 Missing COMET is recorded as null. The log shows the number of available
 seeds for each metric; a single score has no sample standard deviation.
 
@@ -413,7 +423,9 @@ The archive is read-only. Archived reports default to `legacy` in
 `v2`) under `<peft.output_dir>/summaries/`. The v2 tables always go in a
 separate `v2/` subdirectory. COMET-only reports are independent of this choice.
 Use `--statistics legacy` for the original signed gap, sentence-level chrF and
-resampling sequence. This is the archive default. New runs default to
+resampling sequence. Its additional `sentence_chrf_pp` is the mean of SacreBLEU
+sentence scores on those same draws, not corpus chrF++. This is the archive
+default. New runs default to
 `--statistics paired`, which writes under a separate `paired/` subdirectory.
 Use the same statistics and scoring options in Step E, Step F and the paper table.
 
@@ -507,7 +519,7 @@ python analysis/peft/01_peft_results_analysis.py --backbone all --strict
 ```
 
 COMET is optional. Skip Step D and omit `--comet` in Step F to analyze
-corpus chrF, terminology precision/recall/F1 and number preservation only.
+corpus chrF, chrF++, terminology precision/recall/F1 and number preservation.
 BLEU remains the validation selection metric and is reported in Step E.
 Step D defaults to the first seed; it saves per-sentence COMET scores and
 prediction fingerprints in JSON. Run Step E after Step D. An incomplete
@@ -570,7 +582,9 @@ Under the selected report directory:
   effects, and `interaction` is (HH - HL) - (LH - LL), capacity first.
 - Step F fixes validation winners. Each draw resamples seeds and a common
   set of sentence indices across all seeds and systems. It recomputes corpus
-  chrF and pooled term/number metrics, then averages across sampled seeds.
+  chrF, chrF++ and pooled term/number metrics, then averages across sampled seeds.
+  If an older Step E table lacks chrF++, Step F computes it from the saved
+  translations without writing to that table.
   Intervals are descriptive 95% percentile intervals, not simultaneous bounds.
   The optional Equinor document analysis resamples whole `en_doc_id` groups,
   retaining repeated sentences and weighting the pooled metrics by their
@@ -580,7 +594,8 @@ Under the selected report directory:
 - Winner comparisons use two-sided exact sign flips of paired seed differences
   conditional on the test corpus, assuming exchangeable signs under the null.
   Holm correction covers all requested method pairs, metrics and test sets
-  together (100 tests for five methods and both corpora, 120 with COMET). With three seeds
+  together (120 tests for five methods and both corpora, 140 with COMET).
+  Including chrF++ can change adjusted p-values for the other metrics. With three seeds
   the minimum two-sided p-value is 0.25. Do not claim significance from the
   intervals alone. Single-test explorations go under `single_test/`.
 

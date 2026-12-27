@@ -12,7 +12,7 @@ It does not log in to Pelle, submit Slurm jobs or publish experiment data.
 ## Local checks
 
 Run from the repository root with Git, Bash, Python 3.10.13+, PyYAML, NumPy
-and pandas. The CI package versions match `Environment.yml`.
+pandas and sacrebleu. The CI package versions match `Environment.yml`.
 On Windows, put Git Bash's bin directory first on PATH for this check.
 
 ```powershell

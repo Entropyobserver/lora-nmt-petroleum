@@ -194,6 +194,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(len(paths), len(grid))
         self.assertEqual(len(set(paths)), len(grid))
         self.assertEqual(len(pairs), len(bootstrap.BOOTSTRAP_METRICS))
+        self.assertIn("sentence_chrf_pp", [row["metric"] for row in pairs])
         self.assertTrue(all(row["observed_delta"] == 0 for row in pairs))
         self.assertEqual(len(effects), 2 * len(bootstrap.BOOTSTRAP_METRICS))
 
@@ -202,9 +203,17 @@ class ProtocolTests(unittest.TestCase):
         grid = pd.DataFrame(registry.diagnostic_jobs(seeds, ["lora"]))
         grid["validation_bleu"] = [.8, .5, .5, .60000004, .60000004, .60000004] + [.4] * 6
         grid["npd_bleu"] = [.9] * 3 + [.3] * 9
+        grid["validation_chrf_pp"] = [90] * 3 + [55] * 9
+        grid["npd_chrf_pp"] = [74, 76, 78] * 4
+        grid["equinor_chrf_pp"] = [66, 68, 70] * 4
         summary = reports.summarize_by_config(grid)
         best = reports.best_configs(summary)
         self.assertEqual(best.iloc[0]["config_id"], "r8_alpha64")
+        self.assertEqual(best.iloc[0]["validation_chrf_pp_mean"], 55)
+        self.assertEqual(best.iloc[0]["npd_chrf_pp_mean"], 76)
+        self.assertEqual(best.iloc[0]["equinor_chrf_pp_std"], 2)
+        reports.add_gains(best, {"npd_chrf_pp": 66})
+        self.assertEqual(best.iloc[0]["npd_chrf_pp_gain"], 10)
         with tempfile.TemporaryDirectory() as work:
             folder = Path(work)
             grid.to_csv(folder / "results.csv", index=False)
@@ -398,7 +407,11 @@ class ProtocolTests(unittest.TestCase):
             for name in registry.PRIMARY_METRICS:
                 grid[f"{test}_{name}"] = .5
         reports.check_grid(grid, seeds, required=registry.ALL_METHODS)
+        grid["npd_chrf_pp"], grid["equinor_chrf_pp"] = 78, 70
+        reports.check_grid(grid, seeds, required=registry.ALL_METHODS)
+        self.assertIn("chrf_pp", reports.effect_table(grid, paired=True).metric.values)
         for broken in (grid.iloc[:48], grid.drop(columns="equinor_bleu"),
+                       grid.assign(npd_chrf_pp=np.inf), grid.drop(columns="equinor_chrf_pp"),
                        grid.assign(npd_term_f1=np.nan), grid.assign(equinor_chrf=101)):
             with self.assertRaises(ValueError):
                 reports.check_grid(broken, seeds, required=registry.ALL_METHODS)
@@ -610,6 +623,7 @@ class ProtocolTests(unittest.TestCase):
     def test_invalid_scores_never_enter_ranking(self):
         row = dict(trial=0, r=8, alpha=64, dropout=0, bleu=.6, chrf=78, loss=.7)
         for key, value in [("bleu", float("nan")), ("chrf", float("inf")),
+                           ("chrf_pp", -1), ("chrf_pp", float("nan")), ("chrf_pp", 101),
                            ("loss", float("-inf")), ("bleu", 60), ("chrf", 101)]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 check_scores({**row, key: value})
@@ -625,6 +639,8 @@ class ProtocolTests(unittest.TestCase):
             "dropout": "params_dropout", "bleu": "value", "chrf": "user_attrs_chrf",
         })
         trials["state"] = "COMPLETE"
+        # A dominated candidate has the highest chrF++; it must stay off the shortlist.
+        trials["user_attrs_chrf_pp"] = [70, 72, 60, 80, 99]
         study = SimpleNamespace(trials_dataframe=trials.copy)
         with tempfile.TemporaryDirectory() as work:
             stage1.summarize_results(study, Path(work), Mock(), 3)
@@ -635,6 +651,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual([(r["r"], r["pareto_layer"]) for r in result], [(8, 1), (16, 1), (32, 2)])
         self.assertEqual(result[0]["trials"], [0, 1])
         self.assertAlmostEqual(result[0]["bleu"], .6)
+        self.assertEqual(result[0]["chrf_pp"], 71)
 
     def test_incomplete_or_duplicate_jobs(self):
         for jobs in [[1], [1, 1], [1, 2, 2], [1, 3]]:
@@ -746,6 +763,21 @@ class ProtocolTests(unittest.TestCase):
             cfg["seed"] = 1
             with self.assertRaises(RuntimeError):
                 experiment_dir(cfg, "exp1", shared=True, project=root)
+
+    def test_scaling_reports_both_scores_and_selects_by_bleu(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for seed, bleu, pp in [(42, .61, 70), (123, .58, 80)]:
+                run = root / f"size_100/seed_{seed}"
+                run.mkdir(parents=True)
+                row = dict(data_size=100, seed=seed, val_bleu=bleu, val_chrf=78, val_chrf_pp=pp)
+                (run / "metrics.json").write_text(json.dumps(row))
+            scaling.summarize_results(root, [(100, 42), (100, 123)], None, logging.getLogger())
+            output = root / "summaries"
+            summary = pd.read_csv(output / "summary.csv").iloc[0]
+            self.assertEqual((summary.val_chrf_mean, summary.val_chrf_pp_mean), (78, 75))
+            self.assertAlmostEqual(summary.val_chrf_pp_std, 7.0711)
+            self.assertEqual(json.loads((output / "best_model.json").read_text())["seed"], 42)
 
     def test_single_seed_has_blank_standard_deviation(self):
         row = dict(data_size=100, seed=42, val_bleu=.61, val_chrf=78.5)

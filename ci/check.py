@@ -100,7 +100,7 @@ def check_summaries(tmp):
         ]),
         ("b_gridsearch", "exp2_gridsearch", [
             (f"r{r}_a64_d0.0", dict(config=dict(r=r, alpha=64, dropout=0.0),
-                                  val_metrics=dict(bleu=score, chrf=72, loss=0.8)))
+                                  val_metrics=dict(bleu=score, chrf=72, chrf_pp=60 + r, loss=0.8)))
             for r, score in [(8, 0.5), (16, 0.6), (32, 0.6)]
         ]),
     ):
@@ -122,9 +122,10 @@ def check_summaries(tmp):
             assert summary.iloc[0].tolist() == [100, 0.5, 0.1414, 70, 0]
             assert json.loads((output / "best_model.json").read_text())["seed"] == 123
         else:
-            assert list(table) == ["r", "alpha", "dropout", "val_bleu", "val_chrf", "val_loss",
+            assert list(table) == ["r", "alpha", "dropout", "val_bleu", "val_chrf", "val_chrf_pp", "val_loss",
                                    "model_path", "training_time_seconds", "failed"]
-            # r=16 and r=32 tie; the first sorted metrics path wins.
+            assert (table.val_chrf_pp == 60 + table.r).all()
+            # A BLEU tie uses the first sorted path, not the higher chrF++.
             assert json.loads((output / "best_config.json").read_text())["r"] == 16
 
 
@@ -202,7 +203,7 @@ def check_metrics(comet):
     evaluator = BaseEvaluator(use_comet=comet)
     reference = ["Dette er en enkel test."]
     scores = evaluator.evaluate_all(["This is a simple test."], reference, reference)
-    assert scores["bleu"] > .99 and scores["chrf"] > 99
+    assert scores["bleu"] > .99 and scores["chrf"] > 99 and scores["chrf_pp"] > 99
     if comet and scores.get("comet_status") != "ok":
         raise RuntimeError("Check Unbabel/wmt22-comet-da and xlm-roberta-large caches")
 
@@ -274,7 +275,8 @@ def train_smoke(cfg, method, settings):
                    if p.is_cuda and p.requires_grad and "step" in state), default=0)
     if updates == 0:
         raise RuntimeError(f"{method}: no CUDA optimizer update")
-    print(f"OK: {method}, CUDA updates={updates}, validation loss={result['loss']:.4f}")
+    print(f"OK: {method}, CUDA updates={updates}, validation loss={result['loss']:.4f}, "
+          f"chrF={result['chrf']:.2f}, chrF++={result['chrf_pp']:.2f}")
 
 
 def check_gpu(study, config):

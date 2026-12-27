@@ -39,7 +39,7 @@ class CostTests(unittest.TestCase):
         self.trainer.args.fp16 = False
         self.trainer.args.learning_rate = 1e-4
         self.trainer.state.global_step = 40
-        self.trainer.evaluate.return_value = dict(eval_bleu=.58, eval_chrf=78, eval_loss=.7)
+        self.trainer.evaluate.return_value = dict(eval_bleu=.58, eval_chrf=78, eval_chrf_pp=76, eval_loss=.7)
 
     def enter_patch(self, patcher):
         self.addCleanup(patcher.stop)
@@ -73,6 +73,7 @@ class CostTests(unittest.TestCase):
             result = self.runner.train([{}] * 1000, [{"target": "reference"}], self.cfg)
             self.assertEqual(result["cost"], json.loads((self.job / "training/cost.json").read_text()))
             self.assertEqual(result["cost"]["learning_rate"], self.trainer.args.learning_rate)
+            self.assertEqual(result["cost"]["val_chrf_pp"], 76)
             self.assertEqual(result["cost"]["backbone_dtype"], "torch.float32")
             self.assertEqual(result["cost"]["trainable_dtypes"], ["torch.float32"])
             with self.assertLogs("cost", level="INFO") as logs:
@@ -84,7 +85,7 @@ class CostTests(unittest.TestCase):
             self.assertEqual(report.collect(self.root)[0]["status"], "missing_evaluation")
             runtime_cost.finish_cost(runtime_cost.start_cost(), self.job / "evaluation/cost.json",
                                      time_key="evaluation_wall_seconds", scope="test", seed=42,
-                                     test_bleu=.6, test_chrf=79)
+                                     test_bleu=.6, test_chrf=79, test_chrf_pp=77)
         rows = report.collect(self.root)
         self.assertEqual(rows[0]["status"], "missing_result")
         self.assertEqual(report.summarize(rows)[0]["incomplete"], 1)
@@ -100,6 +101,7 @@ class CostTests(unittest.TestCase):
         self.assertEqual(row["evaluation_wall_seconds"], 1.5)
         self.assertIsNone(row["training_peak_mib"])
         self.assertEqual(list(report.comparison(rows))[0]["mean_test_chrf"], 79)
+        self.assertEqual(list(report.comparison(rows))[0]["mean_test_chrf_pp"], 77)
         self.assertEqual(report.summarize(rows)[0]["completed"], 1)
 
     def test_cost_distinguishes_frozen_weights_from_trainable_parameters(self):

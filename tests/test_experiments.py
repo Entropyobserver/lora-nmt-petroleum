@@ -39,13 +39,33 @@ class ExperimentTests(unittest.TestCase):
             training_wall_seconds=7, train_validation_seconds=5, final_export=True,
             trainable_parameters=25, total_parameters=100,
         )
-        self.trainer.train.return_value = dict(model=None, bleu=.61, chrf=78, loss=.7, cost=self.cost)
+        self.trainer.train.return_value = dict(model=None, bleu=.61, chrf=78, chrf_pp=76, loss=.7, cost=self.cost)
         self.trainer.generate_predictions.return_value = ["prediction"]
 
     def assert_cost_logs(self, training=1, evaluation=0):
         messages = [call.args[0] % call.args[1:] for call in self.log.info.call_args_list]
         self.assertEqual(sum("Training + validation: 5.00 s" in m for m in messages), training)
         self.assertEqual(sum("Test evaluation" in m for m in messages), evaluation)
+
+    def test_chrf_orders_use_the_same_translations(self):
+        from sacrebleu.metrics import CHRF
+        from scripts.evaluation.base_evaluator import BaseEvaluator
+
+        # Step 1: Use real corpus scoring without downloading an Evaluate module.
+        evaluator = BaseEvaluator.__new__(BaseEvaluator)
+        evaluator.chrf = Mock()
+
+        def score(predictions, references, word_order):
+            return {"score": CHRF(word_order=word_order).corpus_score(predictions, [references]).score}
+
+        evaluator.chrf.compute.side_effect = score
+        predictions, references = ["olje felt", "gass"], ["oljefelt", "gass"]
+        metrics = evaluator.compute_chrf(predictions, references)
+
+        # Step 2: Word boundaries change chrF++ but not the character-only score.
+        self.assertAlmostEqual(metrics["chrf"], 100)
+        self.assertLess(metrics["chrf_pp"], metrics["chrf"])
+        self.assertEqual([call.kwargs["word_order"] for call in evaluator.chrf.compute.call_args_list], [0, 2])
 
     def test_gpu_smoke_requires_one_l40s(self):
         from ci.check import check_gpu
@@ -209,7 +229,7 @@ class ExperimentTests(unittest.TestCase):
         trainer = self.trainer
         trainer.src_lang, trainer.tgt_lang = "eng_Latn", "nob_Latn"
         evaluator = Mock()
-        evaluator.evaluate_all.side_effect = lambda *args: dict(bleu=.55, chrf=72)
+        evaluator.evaluate_all.side_effect = lambda *args: dict(bleu=.55, chrf=72, chrf_pp=69)
         with patch.object(diagnostic, "get_trainer", return_value=trainer), \
                 patch.object(diagnostic, "experiment_dir", side_effect=lambda cfg, folder, shared: self.out / folder), \
                 patch.object(diagnostic, "get_logger", return_value=self.log), \
@@ -228,6 +248,9 @@ class ExperimentTests(unittest.TestCase):
                 self.assertIn("commit", info["git"])
                 self.assertTrue(info["versions"]["peft"])
                 self.assertEqual(record["train_size"], 2)
+                self.assertEqual(record["validation"]["chrf_pp"], 76)
+                self.assertEqual(record["tests"]["npd"]["chrf_pp"], 69)
+                self.assertEqual(record["tests"]["equinor"]["chrf_pp"], 69)
                 self.assertEqual(record["parameter_counts"]["trainable_percent"], 25)
                 for split in ("npd", "equinor"):
                     self.assertTrue((path / split / "cost.json").is_file())
@@ -299,6 +322,8 @@ class ExperimentTests(unittest.TestCase):
         chrf = CHRF(word_order=0).corpus_score(["olje 3", "9"], [["olje 3", "4"]]).score
         grid = pd.DataFrame(registry.diagnostic_jobs([42, 123, 456], ["lora", "ia3"]))
         grid["npd_chrf"] = chrf
+        chrf_pp = CHRF(word_order=2).corpus_score(["olje 3", "9"], [["olje 3", "4"]]).score
+        grid["npd_chrf_pp"] = chrf_pp
         for key in registry.DOMAIN_METRICS:
             grid["npd_" + key] = .5 if key == "number_preservation" else 1.0
         best = grid.groupby("method").config_id.first().to_dict()
@@ -309,6 +334,11 @@ class ExperimentTests(unittest.TestCase):
             pairs, effects = bootstrap.paired_results(*args)
             self.assertEqual(read.call_count, len(grid))
         self.assertAlmostEqual(pairs[0]["observed_a"], chrf)
+        self.assertNotAlmostEqual(chrf_pp, chrf)
+        self.assertEqual(pairs[1]["metric"], "chrf_pp")
+        self.assertAlmostEqual(pairs[1]["observed_a"], chrf_pp)
+        bootstrap.adjust_holm(pairs)
+        self.assertTrue(all(row["holm_family_size"] == 6 for row in pairs))
         for pair in pairs:
             self.assertEqual((pair["ci_low"], pair["ci_high"]), (0, 0))
         for row in effects:
@@ -317,6 +347,40 @@ class ExperimentTests(unittest.TestCase):
         with patch.object(bootstrap, "read_json", side_effect=[rows, rows[::-1]]):
             with self.assertRaisesRegex(ValueError, "mismatch"):
                 bootstrap.paired_results(*args)
+
+        # Step 3: Old tables are usable, but a conflicting saved score is not.
+        with patch.object(bootstrap, "read_json", return_value=rows):
+            legacy = grid.drop(columns="npd_chrf_pp")
+            recovered, _ = bootstrap.paired_results(legacy, *args[1:])
+            self.assertAlmostEqual(recovered[1]["observed_a"], chrf_pp)
+            grid["npd_chrf_pp"] = chrf
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                bootstrap.paired_results(*args)
+
+    def test_paired_chrf_draws_keep_comet_and_document_weights_aligned(self):
+        from sacrebleu.metrics import CHRF
+        from experiments.peft import f_bootstrap as bootstrap
+
+        # Step 1: Two documents of different lengths; only the second has an error.
+        rows = [dict(source=str(i), prediction=p, reference=r, metadata={"en_doc_id": doc})
+                for i, (p, r, doc) in enumerate([("olje", "olje", "a"), ("gass", "gass", "a"),
+                                                 ("olje felt", "oljefelt", "b")])]
+        chrf, pp = CHRF(word_order=0), CHRF(word_order=2)
+        probabilities = [.9, .8, .4]
+        counts = bootstrap.sentence_counts(rows, [], {}, "v2", pp, probabilities)
+        docs = bootstrap.document_counts(rows, counts, rows)
+        _, draws = bootstrap.paired_draws(docs[None], 8, np.random.default_rng(42), chrf, pp)
+
+        # Step 2: Score each sampled corpus directly, including repeated documents.
+        rng = np.random.default_rng(42)
+        rng.integers(1, size=(8, 1))
+        for sample, scores in zip(rng.integers(2, size=(8, 2)), draws[1:], strict=True):
+            ids = [i for doc in sample for i in ([0, 1] if doc == 0 else [2])]
+            preds = [rows[i]["prediction"] for i in ids]
+            refs = [[rows[i]["reference"] for i in ids]]
+            self.assertAlmostEqual(scores[0], chrf.corpus_score(preds, refs).score)
+            self.assertAlmostEqual(scores[1], pp.corpus_score(preds, refs).score)
+            self.assertAlmostEqual(scores[-1], np.mean([probabilities[i] for i in ids]))
 
     def test_ia3_grid_scales_only_selected_modules(self):
         import torch
@@ -438,9 +502,9 @@ class ExperimentTests(unittest.TestCase):
         runner.tokenizer.pad_token_id = 1
         runner.tokenizer.batch_decode.side_effect = [["translation"], ["reference"]]
         runner.evaluator.compute_bleu.return_value = {"bleu": .5}
-        runner.evaluator.compute_chrf.return_value = {"chrf": 70}
+        runner.evaluator.compute_chrf.return_value = {"chrf": 70, "chrf_pp": 66}
         scores = BaseTrainer.compute_metrics(runner, (np.array([[2, 1]]), np.array([[3, -100]])))
-        self.assertEqual(scores, {"bleu": .5, "chrf": 70})
+        self.assertEqual(scores, {"bleu": .5, "chrf": 70, "chrf_pp": 66})
         runner.evaluator.compute_bleu.assert_called_once_with(["translation"], ["reference"])
 
     def test_fixed_search_subset_and_size_limits(self):
@@ -490,7 +554,7 @@ class ExperimentTests(unittest.TestCase):
         runner.validation_references = ["full reference including the end"]
         runner.tokenizer.pad_token_id = 1
         runner.tokenizer.batch_decode.return_value = ["prediction"]
-        runner.evaluator.evaluate_all.return_value = dict(bleu=.61, chrf=78)
+        runner.evaluator.evaluate_all.return_value = dict(bleu=.61, chrf=78, chrf_pp=76)
         BaseTrainer.compute_metrics(runner, (np.array([[12, -100]]), np.array([[3]])))
         runner.evaluator.evaluate_all.assert_called_once_with([], ["prediction"], runner.validation_references)
         runner.tokenizer.batch_decode.assert_called_once()
@@ -518,6 +582,7 @@ class ExperimentTests(unittest.TestCase):
             path = self.out / f"size_{size}/seed_{seed}/metrics.json"
             row = json.loads(path.read_text())
             self.assertEqual((row["data_size"], row["seed"]), (size, seed))
+            self.assertEqual(row["val_chrf_pp"], 76)
             self.assertFalse(any(key.startswith("test_") for key in row))
         cfg = self.trainer.train.call_args.args[-1]
         cfg["fp16"] = False
@@ -559,13 +624,15 @@ class ExperimentTests(unittest.TestCase):
             folder = raw / f"r{r}_a{alpha}_d{dropout}"
             self.assertEqual(settings["output_dir"], str(folder / "training"))
             metrics = json.loads((folder / "metrics.json").read_text())
-            self.assertEqual(metrics, dict(config=config, val_metrics=dict(bleu=.61, chrf=78, loss=.7),
+            self.assertEqual(metrics, dict(config=config, val_metrics=dict(bleu=.61, chrf=78, chrf_pp=76, loss=.7),
                                            training_time=seconds))
 
         # Step 3: Preserve full training-call times in the summary, separate from cost.json.
         grid.summarize_results(self.out, jobs, None, self.log)
         rows = json.loads((self.out / "summaries/results.json").read_text())
         self.assertEqual({row["r"]: row["training_time_seconds"] for row in rows}, {8: 7, 16: 9})
+        self.assertEqual([row["val_chrf_pp"] for row in rows], [76, 76])
+        self.assertTrue(pd.read_csv(self.out / "summaries/results.csv").val_chrf_pp.eq(76).all())
 
     def test_grid_failures_propagate(self):
         self.trainer.train.side_effect = RuntimeError("interrupted")
@@ -679,7 +746,7 @@ class ExperimentTests(unittest.TestCase):
             callback.on_evaluate(args, state, None, metrics={"eval_bleu": score})
             state.global_step = state.max_steps
             callback.on_evaluate(args, state, None, metrics={"eval_bleu": .1})
-            return dict(bleu=score, chrf=75, loss=.8, cost=self.cost)
+            return dict(bleu=score, chrf=75, chrf_pp=73, loss=.8, cost=self.cost)
 
         self.cfg["experiment"]["num_trials"] = 2
         self.trainer.train.side_effect = simulate
@@ -697,6 +764,8 @@ class ExperimentTests(unittest.TestCase):
         candidates = json.loads((folder / "top_configs.json").read_text())
         self.assertEqual(len(candidates), 1)
         self.assertEqual(candidates[0]["trials"], [0])
+        self.assertEqual(candidates[0]["chrf_pp"], 73)
+        self.assertEqual(pd.read_csv(folder / "results.csv").chrf_pp.dropna().tolist(), [73])
         with patch.object(stage2, "run_root", return_value=self.out):
             jobs = stage2.build_jobs(self.cfg)
         self.assertEqual(jobs, [(0, candidates[0], i, seed) for i, seed in enumerate(self.cfg["experiment"]["seeds"])])
@@ -731,9 +800,10 @@ class ExperimentTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 final.load_lora(self.cfg)
             rows = [dict(config_id=i, r=r, alpha=64, dropout=0, seed=s, val_bleu=b,
-                         val_chrf=78, val_loss=.7, training_time=1, model_path="")
+                         val_chrf=78, val_chrf_pp=90 - i, val_loss=.7, training_time=1, model_path="")
                     for i, (r, b) in enumerate([(8, .61001), (16, .61002)]) for s in (42, 123)]
             stage2.summarize_results(rows, folder, self.log, [42, 123], 2)
+            self.assertEqual(pd.read_csv(folder / "summary.csv").val_chrf_pp_mean.tolist(), [90, 89])
             self.assertEqual(final.load_lora(self.cfg), dict(r=16, alpha=64, dropout=0))
             self.assertEqual(final.load_lora(self.cfg, 32, 32, .1), dict(r=32, alpha=32, dropout=.1))
             for params in [(8,), (0, 64, 0), (8, 64, 1)]:
@@ -755,7 +825,7 @@ class ExperimentTests(unittest.TestCase):
               patch.object(DataManager, "load_splits", return_value=(ds, ds, ds)) as load,
               patch.object(final, "BaseEvaluator") as evaluator,
               patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer) as trainer):
-            evaluator.return_value.evaluate_all.return_value = dict(bleu=.62, chrf=79, comet=.8)
+            evaluator.return_value.evaluate_all.return_value = dict(bleu=.62, chrf=79, chrf_pp=74, comet=.8)
             final.main()
 
         load.assert_called_once_with(include_test=True)
@@ -773,11 +843,12 @@ class ExperimentTests(unittest.TestCase):
             cost = json.loads((folder / "evaluation/cost.json").read_text())
             self.assertEqual(cost["scope"], "test_generation_metrics_and_prediction_save")
             self.assertEqual(cost["test_comet"], .8)
+            self.assertEqual((row["val_chrf_pp"], row["test_chrf_pp"], cost["test_chrf_pp"]), (76, 74, 74))
         self.assert_cost_logs(training=3, evaluation=3)
 
     def test_missing_comet_does_not_discard_predictions(self):
         evaluator = Mock()
-        evaluator.evaluate_all.return_value = dict(bleu=.62, chrf=79, comet=None)
+        evaluator.evaluate_all.return_value = dict(bleu=.62, chrf=79, chrf_pp=74, comet=None)
         ds = TranslationDataset([TranslationSample("s", "r")])
         data = (ds.to_list(), ds.to_list(), ds, final.get_texts(ds))
         lora = final.load_lora(self.cfg, 8, 64, 0)
@@ -812,7 +883,7 @@ class ExperimentTests(unittest.TestCase):
               patch("scripts.model.lora_trainer.LoRATrainer.from_config", return_value=self.trainer) as lora,
               patch("scripts.model.full_trainer.FullTrainer.from_config", return_value=self.trainer) as ft,
               patch.object(compare, "BaseEvaluator") as create):
-            create.return_value.evaluate_all.return_value = dict(bleu=.6, chrf=77)
+            create.return_value.evaluate_all.return_value = dict(bleu=.6, chrf=77, chrf_pp=71)
             compare.main()
         load.assert_called_once_with(include_test=True)
         create.assert_called_once_with(use_comet=False)
@@ -831,6 +902,8 @@ class ExperimentTests(unittest.TestCase):
         self.assertCountEqual(compare.load_paired_results(raw, [42]), rows)
         summary = pd.read_csv(self.out / "summary.csv")
         self.assertEqual(summary["train_validation_seconds_mean"].tolist(), [5] * 4)
+        self.assertEqual(summary["test_chrf_pp_mean"].tolist(), [71] * 4)
+        self.assertTrue(summary["test_chrf_pp_std"].isna().all())
         self.assertIn("time_mean", summary)
         for folder in compare.build_jobs(1001, [42]).values():
             cost = json.loads((raw / folder / "evaluation/cost.json").read_text())
@@ -843,7 +916,7 @@ class ExperimentTests(unittest.TestCase):
         folder = Path(settings["output_dir"])
         folder.mkdir(parents=True)
         cost = dict(self.cost, train_samples=len(train), validation_samples=len(val),
-                    final_export=settings["save_final_model"], val_bleu=.61, val_chrf=78, gpu_name=None)
+                    final_export=settings["save_final_model"], val_bleu=.61, val_chrf=78, val_chrf_pp=76, gpu_name=None)
         for key in ("seed", "fp16", "learning_rate", "r", "alpha", "dropout", "target_modules"):
             if key in settings:
                 cost[key] = settings[key]
@@ -859,7 +932,7 @@ class ExperimentTests(unittest.TestCase):
         ds = TranslationDataset([TranslationSample("source", "ref")])
         data = (ds.to_list(), ds.to_list(), ds, final.get_texts(ds))
         evaluator = Mock()
-        evaluator.evaluate_all.return_value = dict(bleu=.62, chrf=79, comet=None)
+        evaluator.evaluate_all.return_value = dict(bleu=.62, chrf=79, chrf_pp=74, comet=None)
         self.trainer.train.side_effect = self.mock_training_export
         lora = final.load_lora(self.cfg, 8, 64, 0)
         args = (self.cfg, lora, 42, data, evaluator, self.out, self.log)
@@ -907,7 +980,7 @@ class ExperimentTests(unittest.TestCase):
         ds = TranslationDataset([TranslationSample("source", "ref")])
         raw = self.out / "exp6_method_comparison/raw_runs"
         evaluator = Mock()
-        evaluator.evaluate_all.return_value = dict(bleu=.6, chrf=77)
+        evaluator.evaluate_all.return_value = dict(bleu=.6, chrf=77, chrf_pp=71)
         self.trainer.train.side_effect = self.mock_training_export
         data = (ds, ds.to_list(), ds)
         lora, ft = [(self.cfg, job, data, evaluator, raw / folder, self.log)

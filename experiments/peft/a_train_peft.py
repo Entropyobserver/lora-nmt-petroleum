@@ -29,7 +29,7 @@ from experiments.peft.peft_config import (
     diagnostic_jobs, read_config, robustness_config,
 )
 from scripts.data.data_loader import DataManager, check_inputs
-from scripts.evaluation.base_evaluator import check_scores
+from scripts.evaluation.base_evaluator import check_scores, log_scores
 from scripts.experiment import experiment_dir, get_logger, read_json
 from scripts.runtime_cost import finish_cost, log_cost, start_cost
 
@@ -119,9 +119,10 @@ def train_one(cfg, job, trainer, settings, logger):
     seconds = time.perf_counter() - start
     cost = result["cost"]
     log_cost(logger, cost)
+    log_scores(logger, "val", result)
     return result["model"], {
         "train_size": len(train),
-        "validation": {key: result[key] for key in ("bleu", "chrf", "loss")},
+        "validation": {key: result[key] for key in ("bleu", "chrf", "chrf_pp", "loss")},
         "training_time_seconds": seconds,
         "parameter_counts": parameter_counts(cost["trainable_parameters"], cost["total_parameters"]),
     }
@@ -141,7 +142,7 @@ def zero_shot(trainer):
     trainer.configure_generation(model)
     return model, {
         "train_size": 0,
-        "validation": dict(bleu=None, chrf=None, loss=None),
+        "validation": dict(bleu=None, chrf=None, chrf_pp=None, loss=None),
         "training_time_seconds": 0.0,
         "parameter_counts": parameter_counts(0, sum(p.numel() for p in model.parameters())),
     }
@@ -175,7 +176,7 @@ def evaluate_tests(cfg, trainer, model, settings, run_dir, logger, comet):
         write_json(run_dir / f"{name}_predictions.json", rows)
         cost = finish_cost(timer, run_dir / name / "cost.json", scope="test_and_prediction_save",
                            time_key="evaluation_wall_seconds", sample_count=len(rows), seed=settings["seed"])
-        logger.info("%s: BLEU=%.4f chrF=%.2f", name, scores["bleu"], scores["chrf"])
+        log_scores(logger, name, scores)
         log_cost(logger, cost)
     return tests
 

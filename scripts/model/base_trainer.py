@@ -369,6 +369,7 @@ class BaseTrainer(ABC):
             "trainer": trainer,
             "bleu": eval_result["eval_bleu"],
             "chrf": eval_result["eval_chrf"],
+            "chrf_pp": eval_result["eval_chrf_pp"],
             "loss": eval_result["eval_loss"],
         }
         check_scores(result, loss=True)
@@ -386,7 +387,7 @@ class BaseTrainer(ABC):
             else "training_validation_excludes_setup_and_final_save",
             train_validation_seconds=before_export, final_export=export,
             steps=trainer.state.global_step, val_bleu=result["bleu"], val_chrf=result["chrf"],
-            **details,
+            val_chrf_pp=result["chrf_pp"], **details,
         )
         return result
 
@@ -410,7 +411,7 @@ class BaseTrainer(ABC):
             scores.update(self.evaluator.compute_chrf(decoded, references))
         else:
             scores = self.evaluator.evaluate_all([], decoded, self.validation_references)
-        return {"bleu": scores["bleu"], "chrf": scores["chrf"]}
+        return {key: scores[key] for key in ("bleu", "chrf", "chrf_pp")}
 
     def generate_predictions(
         self,

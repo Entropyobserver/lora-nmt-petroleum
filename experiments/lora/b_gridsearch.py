@@ -32,7 +32,7 @@ from scripts.experiment import (
     read_config, read_json, require_complete, save_run_table, select_jobs, write_json,
 )
 from scripts.runtime_cost import log_cost
-from scripts.evaluation.base_evaluator import check_scores
+from scripts.evaluation.base_evaluator import check_scores, log_scores
 
 
 # 1. Experiment design
@@ -77,7 +77,7 @@ def train_and_evaluate(cfg: dict, jobs: list, output_dir: Path, logger) -> None:
         log_cost(logger, result["cost"])
 
         # Step 5: Keep the original metrics format and release this job's model references.
-        scores = {key: result[key] for key in ("bleu", "chrf", "loss")}
+        scores = {key: result[key] for key in ("bleu", "chrf", "chrf_pp", "loss")}
         check_scores(scores, loss=True)
         metrics = {
             "config": {"r": r, "alpha": alpha, "dropout": dropout},
@@ -85,7 +85,7 @@ def train_and_evaluate(cfg: dict, jobs: list, output_dir: Path, logger) -> None:
             "training_time": seconds,
         }
         write_json(run_dir / "metrics.json", metrics)
-        logger.info("val BLEU=%.4f  chrF=%.2f", scores["bleu"], scores["chrf"])
+        log_scores(logger, "val", scores)
         del result, trainer
 
 
@@ -106,9 +106,7 @@ def summarize_results(folder: Path, jobs: list, input_dir: Path | None, logger) 
             "r": config["r"],
             "alpha": config["alpha"],
             "dropout": config["dropout"],
-            "val_bleu": scores["bleu"],
-            "val_chrf": scores["chrf"],
-            "val_loss": scores["loss"],
+            **{f"val_{key}": scores[key] for key in ("bleu", "chrf", "chrf_pp", "loss") if key in scores},
             "model_path": str(path.parent / "training" / "final_model"),
             "training_time_seconds": metrics.get("training_time"),
         })

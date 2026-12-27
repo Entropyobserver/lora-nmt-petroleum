@@ -25,8 +25,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.data.data_loader import DataManager, check_inputs
-from scripts.evaluation.base_evaluator import BaseEvaluator, check_scores, translate_and_score
+from scripts.evaluation.base_evaluator import BaseEvaluator, check_scores, log_scores, translate_and_score
 from scripts.experiment import (
+    add_chrf_pp_summary,
     check_run_dirs, get_logger, job_attempt, prepare_report, read_config, read_json,
     require_complete, resume_job, run_root, save_run_table, write_json,
 )
@@ -124,7 +125,7 @@ def train_and_evaluate(cfg, job, data, evaluator, folder, logger, *, resume=Fals
     # Step 4: Time test generation and scoring only, without COMET or file writes.
     timer = start_cost()
     scores, _ = translate_and_score(trainer, result["model"], test, settings, evaluator)
-    test_scores = {"test_bleu": scores["bleu"], "test_chrf": scores["chrf"]}
+    test_scores = {f"test_{key}": scores[key] for key in ("bleu", "chrf", "chrf_pp")}
     cost = finish_cost(
         timer, folder / "evaluation" / "cost.json",
         scope="test_generation_and_metrics", time_key="evaluation_wall_seconds",
@@ -137,6 +138,7 @@ def train_and_evaluate(cfg, job, data, evaluator, folder, logger, *, resume=Fals
         **run,
         "val_bleu": result["bleu"],
         "val_chrf": result["chrf"],
+        "val_chrf_pp": result["chrf_pp"],
         "val_loss": result["loss"],
         **test_scores,
         "training_time_seconds": seconds,
@@ -144,8 +146,8 @@ def train_and_evaluate(cfg, job, data, evaluator, folder, logger, *, resume=Fals
         **params,
     }
     write_json(folder / "metrics.json", metrics)
-    logger.info("val BLEU=%.4f  chrF=%.2f", result["bleu"], result["chrf"])
-    logger.info("test BLEU=%.4f  chrF=%.2f", scores["bleu"], scores["chrf"])
+    log_scores(logger, "val", result)
+    log_scores(logger, "test", scores)
     return metrics
 
 
@@ -201,7 +203,10 @@ def summarize_results(results, output_dir, logger):
         test_bleu_std=("test_bleu", "std"),
         test_chrf_mean=("test_chrf", "mean"),
         time_mean=("training_time_seconds", "mean"),
-    ).round(4)
+    )
+    if "test_chrf_pp" in df:
+        add_chrf_pp_summary(summary, groups, "test_chrf_pp")
+    summary = summary.round(4)
 
     # Older runs may lack pre-export timing. Never average only part of a group.
     if "train_validation_seconds" in df:
@@ -209,7 +214,7 @@ def summarize_results(results, output_dir, logger):
         complete = times.count() == groups.size()
         summary["train_validation_seconds_mean"] = times.mean().where(complete).round(4)
     summary.to_csv(output_dir / "summary.csv")
-    logger.info("\n%s", summary)
+    logger.info("\n%s", summary.to_string())
     logger.info("Results saved to %s", output_dir)
 
 

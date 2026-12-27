@@ -119,11 +119,16 @@ def plot_comparison(df, archived):
                               ("trainable_parameters", "Trainable parameters (millions)", 1e-6)]:
         if key in df and np.isfinite(df[key]).all() and (df[key] > 0).all():
             panels.append((key, title, scale))
-    if len(panels) == 2:
+    if "test_chrf_pp" in df and df.test_chrf_pp.notna().all():
+        panels[1:1] = [("test_chrf", "Test chrF", 1), ("test_chrf_pp", "Test chrF++", 1)]
+    elif len(panels) == 2:
         panels.insert(1, ("test_chrf", "Test chrF", 1))
-    cols = 2 if len(panels) == 4 else len(panels)
-    fig, axes = plt.subplots(len(panels) // cols, cols, figsize=(12, 8 if cols == 2 else 4.8),
+    cols = 2 if len(panels) == 4 else 3
+    rows = (len(panels) + cols - 1) // cols
+    fig, axes = plt.subplots(rows, cols, figsize=(12, 8 if rows == 2 else 4.8),
                              layout="constrained")
+    for unused in axes.flat[len(panels):]:
+        unused.remove()
     sizes = sorted(df.train_samples.unique())
     for ax, (key, title, scale) in zip(axes.flat, panels):
         style(ax)

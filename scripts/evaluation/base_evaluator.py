@@ -1,7 +1,7 @@
 """Shared translation metrics for LoRA and PEFT.
 
 Input: predictions and references in the same order, plus sources for COMET.
-Output: BLEU (0-1), chrF (0-100), COMET status and optional COMET scores.
+Output: BLEU (0-1), chrF and chrF++ (0-100), COMET status and optional scores.
 """
 
 import math
@@ -20,6 +20,9 @@ def check_scores(row, prefix="", *, loss=False):
     """Reject missing/non-finite metrics before ranking or aggregating seeds."""
     check_bleu(row.get(prefix + "bleu"))
     bounds = {"chrf": 100}
+    # Historical records predate chrF++. Never substitute chrF for a missing score.
+    if prefix + "chrf_pp" in row:
+        bounds["chrf_pp"] = 100
     if loss or prefix + "loss" in row:
         bounds["loss"] = math.inf
     for name, upper in bounds.items():
@@ -28,6 +31,12 @@ def check_scores(row, prefix="", *, loss=False):
         if (isinstance(value, bool) or not isinstance(value, (int, float))
                 or not math.isfinite(value) or not 0 <= value <= upper):
             raise ValueError(f"Invalid {key}: {value!r}")
+
+
+def log_scores(logger, split, scores):
+    """Report both corpus scores for the same translations."""
+    logger.info("%s BLEU=%.4f  chrF=%.2f  chrF++=%.2f",
+                split, scores["bleu"], scores["chrf"], scores["chrf_pp"])
 
 
 def get_texts(dataset):
@@ -92,9 +101,10 @@ class BaseEvaluator:
         }
 
     def compute_chrf(self, predictions: List[str], references: List[str]) -> Dict:
-        """Compute corpus chrF using character n-grams only."""
-        result = self.chrf.compute(predictions=predictions, references=references, word_order=0)
-        return {"chrf": result["score"]}
+        """Score the same translations twice. Only chrF++ includes word n-grams."""
+        chrf = self.chrf.compute(predictions=predictions, references=references, word_order=0)
+        chrf_pp = self.chrf.compute(predictions=predictions, references=references, word_order=2)
+        return {"chrf": chrf["score"], "chrf_pp": chrf_pp["score"]}
 
     def compute_comet(
         self,
@@ -159,7 +169,7 @@ class BaseEvaluator:
         metrics.update(self.compute_chrf(predictions, references))
         check_scores(metrics)
 
-        # Step 4: Keep BLEU and chrF even if COMET fails.
+        # Step 4: Keep all corpus scores even if COMET fails.
         # When COMET is disabled, historical reports include only its status.
         if self.use_comet:
             metrics.update(self.compute_comet(sources, predictions, references))

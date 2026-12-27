@@ -27,11 +27,12 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.data.data_loader import DataManager, check_inputs, training_size
 from scripts.experiment import (
+    add_chrf_pp_summary,
     check_run_dirs, metrics_files, parse_job_args, prepare_experiment,
     read_config, read_json, require_complete, save_run_table, select_jobs, write_json,
 )
 from scripts.runtime_cost import log_cost
-from scripts.evaluation.base_evaluator import check_scores
+from scripts.evaluation.base_evaluator import check_scores, log_scores
 
 
 # 1. Experiment design
@@ -92,11 +93,12 @@ def train_and_evaluate(cfg: dict, jobs: list, output_dir: Path, logger) -> None:
             "seed": seed,
             "val_bleu": result["bleu"],
             "val_chrf": result["chrf"],
+            "val_chrf_pp": result["chrf_pp"],
             "val_loss": result["loss"],
             "model_path": result.get("final_model_path", ""),
         }
         write_json(run_dir / "metrics.json", metrics)
-        logger.info("val BLEU=%.4f  chrF=%.2f", metrics["val_bleu"], metrics["val_chrf"])
+        log_scores(logger, "val", result)
         del result, trainer
 
 
@@ -124,13 +126,16 @@ def summarize_results(folder: Path, jobs: list, input_dir: Path | None, logger) 
     df = save_run_table(results, output_dir, columns=columns)
 
     # Step 4: Calculate the mean and sample standard deviation for each size.
-    summary = df.groupby("data_size").agg(
+    groups = df.groupby("data_size")
+    summary = groups.agg(
         val_bleu_mean=("val_bleu", "mean"),
         val_bleu_std=("val_bleu", "std"),
         val_chrf_mean=("val_chrf", "mean"),
         val_chrf_std=("val_chrf", "std"),
-    ).round(4)
-    summary.to_csv(output_dir / "summary.csv")
+    )
+    if "val_chrf_pp" in df:
+        add_chrf_pp_summary(summary, groups, "val_chrf_pp")
+    summary.round(4).to_csv(output_dir / "summary.csv")
 
     # Step 5: Select the best individual model by validation BLEU.
     best = max(results, key=lambda row: row["val_bleu"])

@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.data.data_loader import DataManager, check_inputs
-from scripts.evaluation.base_evaluator import check_bleu, check_scores
+from scripts.evaluation.base_evaluator import check_bleu, check_scores, log_scores
 from scripts.experiment import dominates, experiment_dir, get_logger, lora_key, read_config, write_json
 from scripts.runtime_cost import log_cost
 
@@ -103,10 +103,10 @@ def train_and_evaluate(cfg: dict, study, output_dir: Path, logger) -> None:
         log_cost(logger, result["cost"])
 
         # Step 5: Keep chrF for candidate selection, but return only BLEU to Optuna.
-        scores = {key: result[key] for key in ("bleu", "chrf", "loss")}
-        logger.info("BLEU=%.4f  chrF=%.2f", scores["bleu"], scores["chrf"])
+        scores = {key: result[key] for key in ("bleu", "chrf", "chrf_pp", "loss")}
+        log_scores(logger, "val", scores)
         write_json(trial_dir / "result.json", {"trial": trial.number, "params": params, **scores})
-        for key in ("chrf", "loss"):
+        for key in ("chrf", "chrf_pp", "loss"):
             trial.set_user_attr(key, float(scores[key]))
         return scores["bleu"]
 
@@ -120,7 +120,9 @@ def train_and_evaluate(cfg: dict, study, output_dir: Path, logger) -> None:
 def summarize_results(study, output_dir: Path, logger, limit: int) -> None:
     """Average repeated trials and select distinct candidates by Pareto layer."""
     # Step 1: Keep pruned trials in the history, but exclude them from selection.
-    df = study.trials_dataframe().rename(columns={"user_attrs_chrf": "chrf", "user_attrs_loss": "loss"})
+    df = study.trials_dataframe().rename(columns={
+        "user_attrs_chrf": "chrf", "user_attrs_chrf_pp": "chrf_pp", "user_attrs_loss": "loss",
+    })
     df.to_csv(output_dir / "results.csv", index=False)
     completed = df.loc[df["state"] == "COMPLETE"].rename(columns={
         "number": "trial", "value": "bleu",
@@ -131,12 +133,15 @@ def summarize_results(study, output_dir: Path, logger, limit: int) -> None:
     # Step 2: Pool repeated configurations before comparing their average scores.
     groups = defaultdict(list)
     columns = ["trial", "r", "alpha", "dropout", "bleu", "chrf"]
+    if "chrf_pp" in completed:
+        columns.append("chrf_pp")
     for row in completed.reindex(columns=columns).to_dict("records"):
         check_scores(row)
         groups[lora_key(row)].append(row)
     if not groups or limit < 1:
         raise ValueError("No candidates available")
 
+    # chrF++ is descriptive only. The Pareto pair and tie-breaks stay unchanged.
     scores = {}
     for key, group in groups.items():
         scores[key] = mean(r["bleu"] for r in group), mean(r["chrf"] for r in group)
@@ -151,9 +156,11 @@ def summarize_results(study, output_dir: Path, logger, limit: int) -> None:
         front.sort(key=lambda k: (-scores[k][0], -scores[k][1], k))
         for key in front[:limit - len(chosen)]:
             bleu, chrf = scores.pop(key)
-            chosen.append(dict(r=key[0], alpha=key[1], dropout=key[2],
-                               bleu=bleu, chrf=chrf, pareto_layer=layer,
-                               trials=[row["trial"] for row in groups[key]]))
+            candidate = dict(r=key[0], alpha=key[1], dropout=key[2], bleu=bleu, chrf=chrf,
+                             pareto_layer=layer, trials=[row["trial"] for row in groups[key]])
+            if "chrf_pp" in completed:
+                candidate["chrf_pp"] = mean(row["chrf_pp"] for row in groups[key])
+            chosen.append(candidate)
         layer += 1
 
     # Step 4: Pass the shortlist to Experiment 4 without declaring a winner.

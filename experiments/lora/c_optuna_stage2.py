@@ -26,10 +26,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.experiment import (
+    add_chrf_pp_summary,
     get_logger, job_attempt, lora_key, prepare_report, read_config, read_json,
     require_complete, run_root, save_run_table, write_json,
 )
-from scripts.evaluation.base_evaluator import check_scores
+from scripts.evaluation.base_evaluator import check_scores, log_scores
 from scripts.data.data_loader import DataManager, check_inputs
 from scripts.runtime_cost import log_cost
 
@@ -74,7 +75,8 @@ def check_saved_result(folder: Path, config: dict, run: int, seed: int) -> dict 
         raise ValueError(f"Invalid training time: {folder}")
     cost = read_json(folder / "training/cost.json")
     if (lora_key(cost) != lora_key(config) or cost["val_bleu"] != scores["bleu"]
-            or cost["val_chrf"] != scores["chrf"]):
+            or cost["val_chrf"] != scores["chrf"]
+            or cost.get("val_chrf_pp") != scores.get("chrf_pp")):
         raise ValueError(f"Training cost and metrics disagree: {folder}")
 
     # Step 3: Require a complete adapter export in either supported format.
@@ -126,11 +128,11 @@ def train_and_evaluate(cfg: dict, jobs: list, output_dir: Path, logger, *, resum
             result = trainer.train(train_data, val_data, settings)
             seconds = time.time() - start
             log_cost(logger, result["cost"])
-            scores = {key: result[key] for key in ("bleu", "chrf", "loss")}
+            scores = {key: result[key] for key in ("bleu", "chrf", "chrf_pp", "loss")}
             metrics = {"config": config, "run": run, "seed": seed,
                        "val_metrics": scores, "training_time": seconds}
             write_json(run_dir / "metrics.json", metrics)
-            logger.info("val BLEU=%.4f  chrF=%.2f", scores["bleu"], scores["chrf"])
+            log_scores(logger, "val", scores)
             del result, trainer
 
         # Step 5: Use the same report columns for new and recovered runs.
@@ -139,7 +141,7 @@ def train_and_evaluate(cfg: dict, jobs: list, output_dir: Path, logger, *, resum
             "config_id": config_id, "run": run, "seed": seed,
             **{key: config[key] for key in ("r", "alpha", "dropout")},
             "stage1_bleu": config["bleu"],
-            **{f"val_{key}": scores[key] for key in ("bleu", "chrf", "loss")},
+            **{f"val_{key}": scores[key] for key in ("bleu", "chrf", "chrf_pp", "loss") if key in scores},
             "model_path": str(run_dir / "training" / "final_model"),
             "training_time": metrics["training_time"],
         })
@@ -159,15 +161,18 @@ def summarize_results(results: list, output_dir: Path, logger, expected_seeds: l
         raise RuntimeError("No successful Stage 2 runs")
 
     # Step 2: Keep full precision when comparing averages across seeds.
-    summary = df.groupby("config_id").agg(
+    groups = df.groupby("config_id")
+    summary = groups.agg(
         val_bleu_mean=("val_bleu", "mean"),
         val_bleu_std=("val_bleu", "std"),
         val_chrf_mean=("val_chrf", "mean"),
         val_loss_mean=("val_loss", "mean"),
         runs=("seed", "count"),
     )
+    if "val_chrf_pp" in df:
+        add_chrf_pp_summary(summary, groups, "val_chrf_pp")
     summary.to_csv(output_dir / "summary.csv")
-    logger.info(f"\n{summary}")
+    logger.info("\n%s", summary.to_string())
 
     # Step 3: Keep partial reports but never select an incomplete winner.
     completed = list(zip(df["config_id"], df["seed"]))

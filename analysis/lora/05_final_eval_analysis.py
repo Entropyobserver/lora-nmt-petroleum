@@ -27,6 +27,7 @@ def load_results(input_file):
                 "configuration": config,
                 "test_bleu": metrics.get("bleu"),
                 "test_chrf": metrics.get("chrf"),
+                **({"test_chrf_pp": metrics["chrf_pp"]} if "chrf_pp" in metrics else {}),
                 "test_comet": metrics.get("comet"),
             }
         ]
@@ -42,7 +43,7 @@ def load_results(input_file):
 def summarize(rows):
     for row in rows:
         check_scores(row, "test_")
-    metrics = ["test_bleu", "test_chrf", "test_comet"]
+    metrics = ["test_bleu", "test_chrf", "test_chrf_pp", "test_comet"]
     summary = {}
     for metric in metrics:
         values = [row.get(metric) for row in rows if row.get(metric) is not None]
@@ -58,7 +59,7 @@ def summarize(rows):
 
 def plot_metrics(summary, output_dir, label):
     output_dir.mkdir(parents=True, exist_ok=True)
-    order = [("test_bleu", "BLEU"), ("test_chrf", "chrF"), ("test_comet", "COMET")]
+    order = [("test_bleu", "BLEU"), ("test_chrf", "chrF"), ("test_chrf_pp", "chrF++"), ("test_comet", "COMET")]
     available = [(key, name) for key, name in order if key in summary]
 
     names = [name for _, name in available]
@@ -66,7 +67,8 @@ def plot_metrics(summary, output_dir, label):
     stds = [summary[key]["std"] for key, _ in available]
 
     plt.figure(figsize=(8, 5))
-    bars = plt.bar(names, means, yerr=stds, color=["#2E86AB", "#A23B72", "#F18F01"], capsize=5)
+    colors = {"BLEU": "#2E86AB", "chrF": "#A23B72", "chrF++": "#168570", "COMET": "#F18F01"}
+    bars = plt.bar(names, means, yerr=stds, color=[colors[name] for name in names], capsize=5)
     plt.ylabel("Score", fontsize=12, fontweight="bold")
     plt.title(f"Final Evaluation Metrics ({label})", fontsize=14, fontweight="bold")
     plt.grid(True, axis="y", alpha=0.3)

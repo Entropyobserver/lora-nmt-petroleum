@@ -93,7 +93,8 @@ def evaluate_subset(rows, indices):
         "count": len(indices),
         "bleu": sacrebleu.corpus_bleu(preds, refs).score / 100,
         "chrf": sacrebleu.corpus_chrf(preds, refs, word_order=0).score,
-        "metric_backend": f"sacrebleu {sacrebleu.__version__}, BLEU / 100, chrF",
+        "chrf_pp": sacrebleu.corpus_chrf(preds, refs, word_order=2).score,
+        "metric_backend": f"sacrebleu {sacrebleu.__version__}, BLEU / 100, chrF, chrF++",
     }
 
 
@@ -193,7 +194,7 @@ def score_predictions(predictions, test_rows, clean_indices, contaminated_indice
         metrics = {"full": full, "clean": clean,
                    "contaminated": evaluate_subset(rows, contaminated_indices)}
         if clean["count"]:
-            for key in ("bleu", "chrf"):
+            for key in ("bleu", "chrf", "chrf_pp"):
                 metrics[f"{key}_drop_full_minus_clean"] = full[key] - clean[key]
         original, _ = job_attempt(path.parent)
         results[original.name] = metrics

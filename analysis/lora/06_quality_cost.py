@@ -72,11 +72,11 @@ def collect(root):
                 "seed", "train_samples", "validation_samples", "r", "alpha", "dropout",
                 "device", "gpu_name", "trainable_parameters", "total_parameters",
                 "steps", "final_export", "training_wall_seconds", "train_validation_seconds",
-                "val_bleu", "val_chrf")},
+                "val_bleu", "val_chrf", "val_chrf_pp")},
             "training_peak_mib": train.get("peak_allocated_memory_mib"),
             "evaluation_peak_mib": test.get("peak_allocated_memory_mib"),
             **{k: test.get(k) for k in ("evaluation_wall_seconds", "sample_count",
-                                       "use_comet", "test_bleu", "test_chrf", "test_comet")},
+                                       "use_comet", "test_bleu", "test_chrf", "test_chrf_pp", "test_comet")},
         })
     if not rows:
         raise ValueError(f"No training directories in {root}")
@@ -118,12 +118,14 @@ def comparison(rows):
         if row["experiment"] == "exp6_method_comparison" and row["status"] == "completed":
             groups[row["method"], row["train_samples"], row["device"], row["gpu_name"]].append(row)
     for (method, size, device, gpu), group in sorted(groups.items(), key=lambda item: str(item[0])):
+        chrf_pp = [row.get("test_chrf_pp") for row in group]
         yield {
             "method": method, "train_samples": size, "device": device, "gpu_name": gpu,
             "seeds": sorted(r["seed"] for r in group),
             **{f"mean_{key}": mean(r[key] for r in group) for key in (
                 "trainable_parameters", "train_validation_seconds", "evaluation_wall_seconds",
                 "test_bleu", "test_chrf")},
+            "mean_test_chrf_pp": mean(chrf_pp) if None not in chrf_pp else None,
             "training_peak_mib": max((r["training_peak_mib"] for r in group
                                       if r["training_peak_mib"] is not None), default=None),
         }

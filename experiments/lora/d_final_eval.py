@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from scripts.data.data_loader import DataManager, check_inputs
-from scripts.evaluation.base_evaluator import BaseEvaluator, check_bleu, get_texts, translate_and_score
+from scripts.evaluation.base_evaluator import BaseEvaluator, check_bleu, get_texts, log_scores, translate_and_score
 from scripts.experiment import (
     get_logger, prepare_report, read_config, read_json, resume_job, run_root, save_run_table, write_json,
 )
@@ -102,7 +102,7 @@ def train_and_evaluate(cfg, lora, seed, data, evaluator, output_dir, logger, *, 
     trainer = LoRATrainer.from_config(cfg)
     result = trainer.train(train, val, settings)
     log_cost(logger, result["cost"])
-    logger.info("val BLEU=%.4f  chrF=%.2f", result["bleu"], result["chrf"])
+    log_scores(logger, "val", result)
 
     # Step 3: Time translation, scoring and saving the predictions together.
     timer = start_cost()
@@ -111,8 +111,9 @@ def train_and_evaluate(cfg, lora, seed, data, evaluator, output_dir, logger, *, 
     )
     comet = scores.get("comet")
     if comet is None:
-        logger.warning("COMET unavailable for seed %s; retaining predictions, BLEU and chrF", seed)
-    logger.info("test BLEU=%.4f chrF=%.2f COMET=%s", scores["bleu"], scores["chrf"], comet)
+        logger.warning("COMET unavailable for seed %s; keeping predictions and other scores", seed)
+    log_scores(logger, "test", scores)
+    logger.info("test COMET=%s", comet)
 
     # Step 4: Save the scores and aligned translations for error analysis.
     metrics = {
@@ -120,9 +121,11 @@ def train_and_evaluate(cfg, lora, seed, data, evaluator, output_dir, logger, *, 
         "configuration": lora,
         "val_bleu": result["bleu"],
         "val_chrf": result["chrf"],
+        "val_chrf_pp": result["chrf_pp"],
         "val_loss": result["loss"],
         "test_bleu": scores["bleu"],
         "test_chrf": scores["chrf"],
+        "test_chrf_pp": scores["chrf_pp"],
         "test_comet": comet,
         "comet_status": scores.get("comet_status", "ok" if comet is not None else "unavailable"),
         "dataset_sizes": sizes,
@@ -139,7 +142,7 @@ def train_and_evaluate(cfg, lora, seed, data, evaluator, output_dir, logger, *, 
         timer, folder / "evaluation" / "cost.json",
         scope="test_generation_metrics_and_prediction_save", time_key="evaluation_wall_seconds",
         seed=seed, sample_count=len(sources), use_comet=comet is not None,
-        test_comet=comet, test_bleu=scores["bleu"], test_chrf=scores["chrf"],
+        test_comet=comet, test_bleu=scores["bleu"], test_chrf=scores["chrf"], test_chrf_pp=scores["chrf_pp"],
     )
     log_cost(logger, cost)
     return metrics
@@ -150,7 +153,8 @@ def train_and_evaluate(cfg, lora, seed, data, evaluator, output_dir, logger, *, 
 def summarize_results(results, output_dir, logger):
     """Keep every seed in the table. Average only available scores."""
     df = save_run_table(results, output_dir, "all_results")
-    metrics = [("test_bleu", "BLEU: ", 4), ("test_chrf", "chrF: ", 2), ("test_comet", "COMET:", 4)]
+    metrics = [("test_bleu", "BLEU: ", 4), ("test_chrf", "chrF: ", 2),
+               ("test_chrf_pp", "chrF++:", 2), ("test_comet", "COMET:", 4)]
     for metric, label, digits in metrics:
         if metric not in df or df[metric].isna().all():
             logger.info("Test %s unavailable (n=0)", label)

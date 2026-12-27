@@ -24,9 +24,11 @@ from scripts.experiment import check_run_dirs
 
 def pooled_grid(df, paired):
     """Variation across settings and seeds, not uncertainty for one winner."""
-    columns = ["validation_bleu"]
+    columns = [key for key in ("validation_bleu", "validation_chrf", "validation_chrf_pp") if key in df]
     for test in ("npd", "equinor"):
         columns.extend(f"{test}_{metric}" for metric in PRIMARY_METRICS)
+        if f"{test}_chrf_pp" in df:
+            columns.append(f"{test}_chrf_pp")
         if paired and f"{test}_comet" in df:
             columns.append(f"{test}_comet")
     columns.append("training_time_seconds")
@@ -76,8 +78,9 @@ def main():
         tables[output / "cross_backbone_winners.csv"] = lora
         settings = pd.concat([df.loc[df.method == "lora"].assign(backbone=name)
                               for name, df in studies.items()], ignore_index=True)
-        columns = ["backbone", "config_id", "alpha_over_r", "seed", "validation_bleu",
-                   "npd_bleu", "equinor_bleu", "device", *COST_FIELDS]
+        scores = [f"{split}_{metric}" for split in ("validation", "npd", "equinor")
+                  for metric in ("bleu", "chrf", "chrf_pp") if f"{split}_{metric}" in settings]
+        columns = ["backbone", "config_id", "alpha_over_r", "seed", *scores, "device", *COST_FIELDS]
         tables[output / "cross_backbone_quality_cost.csv"] = settings.reindex(columns=columns)
 
     # Step 4: Keep paper tables with the exact Step E version used above.

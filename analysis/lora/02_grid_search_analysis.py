@@ -151,6 +151,8 @@ def print_best_config(df):
     print(f"Dropout: {best_config['dropout']}")
     print(f"BLEU: {best_config['val_bleu']:.4f}")
     print(f"chrF: {best_config['val_chrf']:.2f}")
+    if pd.notna(best_config.get("val_chrf_pp")):
+        print(f"chrF++: {best_config['val_chrf_pp']:.2f}")
     print(f"Loss: {best_config['val_loss']:.4f}")
     print("=" * 50)
 

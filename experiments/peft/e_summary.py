@@ -45,8 +45,12 @@ def flatten_record(record: dict, *, baseline=False) -> dict:
         )
         optional = {"capacity_axis", "capacity_value", "magnitude_axis", "magnitude_proxy_type", "magnitude_value"}
         row = {key: record.get(key) if key in optional else record[key] for key in columns}
+    validation = record.get("validation") or {}
+    if not baseline or (row["method"] == "full_ft" and "chrf_pp" in validation):
         for key in ("bleu", "chrf", "loss"):
-            row[f"validation_{key}"] = record["validation"][key]
+            row[f"validation_{key}"] = validation[key]
+        if "chrf_pp" in validation:
+            row["validation_chrf_pp"] = validation["chrf_pp"]
     if "backbone" in record:
         row.update(backbone=record["backbone"], model_name=record["model_name"])
 
@@ -234,7 +238,7 @@ def summarize_by_config(df: pd.DataFrame, *, baseline=False) -> pd.DataFrame:
     measured = "train_validation_seconds" in df or baseline
     metrics = [col for col in df if col.startswith(("npd_", "equinor_")) and not col.endswith("_status")
                and not (measured and col.endswith("_comet_std"))]
-    extra = ["validation_bleu", "validation_chrf", "training_time_seconds",
+    extra = ["validation_bleu", "validation_chrf", "validation_chrf_pp", "training_time_seconds",
              "trainable_parameters", "trainable_percent"]
     if measured:
         extra.extend(["train_validation_seconds", "peak_allocated_memory_mib", "total_parameters", "steps"])
@@ -321,7 +325,7 @@ def effect_table(df: pd.DataFrame, *, paired=False) -> pd.DataFrame:
     rows = []
     for method, group in corner_groups(df):
         for test_name in ("npd", "equinor"):
-            for metric in PRIMARY_METRICS:
+            for metric in (*PRIMARY_METRICS, "chrf_pp"):
                 col = f"{test_name}_{metric}"
                 if col not in group.columns:
                     continue
@@ -347,11 +351,14 @@ def effect_table(df: pd.DataFrame, *, paired=False) -> pd.DataFrame:
 
 
 def check_test_scores(df):
-    """COMET is optional. The six primary metrics must cover both test sets."""
+    """Old reports lack chrF++. If present, require both test sets and every seed."""
+    metrics = PRIMARY_METRICS
+    if "npd_chrf_pp" in df or "equinor_chrf_pp" in df:
+        metrics = (*metrics, "chrf_pp")
     for test in ("npd", "equinor"):
-        for metric in PRIMARY_METRICS:
+        for metric in metrics:
             key = f"{test}_{metric}"
-            upper = 100 if metric == "chrf" else 1
+            upper = 100 if metric in ("chrf", "chrf_pp") else 1
             if key not in df or not all(type(x) in (int, float) and 0 <= x <= upper for x in df[key]):
                 raise ValueError(f"Missing or invalid {key}")
 
@@ -363,6 +370,8 @@ def check_grid(df, seeds, *, grids=None, required=None, paired=False):
             raise ValueError(f"Cannot combine different {column} protocols")
     for score in df["validation_bleu"]:
         check_bleu(score)
+    if "validation_chrf_pp" in df and not df.validation_chrf_pp.between(0, 100).all():
+        raise ValueError("Missing or invalid validation chrF++")
     methods = required if required is not None else df["method"].unique()
     expected = diagnostic_jobs(seeds, methods, grids=grids)
     require_complete(
@@ -435,7 +444,7 @@ def study_tables(df, baselines, paired):
 def add_gains(winners, zero):
     """Compare each validation winner only to its own frozen checkpoint."""
     for test in ("npd", "equinor"):
-        for metric in (*PRIMARY_METRICS, "comet"):
+        for metric in (*PRIMARY_METRICS, "chrf_pp", "comet"):
             key = f"{test}_{metric}"
             if key in zero and pd.notna(zero[key]) and f"{key}_mean" in winners:
                 winners[f"{key}_gain"] = winners[f"{key}_mean"] - zero[key]

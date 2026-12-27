@@ -24,18 +24,19 @@ def load_and_group(results_file):
         raise KeyError("Missing training size")
 
     # Step 2: Plot only validated scores. Single seeds have zero error-bar length.
+    metrics = ["val_bleu", "val_chrf"]
+    if all("val_chrf_pp" in row for row in rows):
+        metrics.append("val_chrf_pp")
     grouped = defaultdict(list)
     for row in rows:
         check_scores(row, "val_")
-        grouped[row[size_field]].append((row["val_bleu"], row["val_chrf"]))
+        grouped[row[size_field]].append([row[key] for key in metrics])
 
     sizes = sorted(grouped)
     means = [np.mean(grouped[size], axis=0) for size in sizes]
-    stds = [np.std(grouped[size], axis=0, ddof=1) if len(grouped[size]) > 1 else (0.0, 0.0)
+    stds = [np.std(grouped[size], axis=0, ddof=1) if len(grouped[size]) > 1 else np.zeros(len(metrics))
             for size in sizes]
-    bleus, chrfs = zip(*means)
-    bleu_stds, chrf_stds = zip(*stds)
-    return sizes, list(bleus), list(chrfs), list(bleu_stds), list(chrf_stds), "validation"
+    return sizes, dict(zip(metrics, zip(*means))), dict(zip(metrics, zip(*stds)))
 
 
 def compute_marginal_gains(sizes, bleus):
@@ -55,11 +56,12 @@ def find_optimal(sizes, bleus, threshold=0.95):
     return None, best
 
 
-def plot_quality(ax, sizes, bleus, chrfs, bleu_stds, chrf_stds, optimal_idx, best_bleu, metric_label):
+def plot_quality(ax, sizes, means, stds, optimal_idx, best_bleu):
     color1 = "#2E86AB"
     color2 = "#A23B72"
 
-    ax.errorbar(sizes, bleus, yerr=bleu_stds, fmt="o-", linewidth=2.5, markersize=8,
+    bleus = means["val_bleu"]
+    ax.errorbar(sizes, bleus, yerr=stds["val_bleu"], fmt="o-", linewidth=2.5, markersize=8,
                 color=color1, capsize=5, capthick=2, label="BLEU")
     ax.set_xlabel("Training Data Size", fontsize=12)
     ax.set_ylabel("BLEU Score", color=color1, fontsize=12)
@@ -82,16 +84,19 @@ def plot_quality(ax, sizes, bleus, chrfs, bleu_stds, chrf_stds, optimal_idx, bes
         )
 
     ax2 = ax.twinx()
-    ax2.errorbar(sizes, chrfs, yerr=chrf_stds, fmt="s--", linewidth=2.5, markersize=8,
+    ax2.errorbar(sizes, means["val_chrf"], yerr=stds["val_chrf"], fmt="s--", linewidth=2.5, markersize=8,
                  color=color2, capsize=5, capthick=2, label="chrF")
-    ax2.set_ylabel("chrF Score", color=color2, fontsize=12)
+    if "val_chrf_pp" in means:
+        ax2.errorbar(sizes, means["val_chrf_pp"], yerr=stds["val_chrf_pp"], fmt="^:",
+                     color="#168570", linewidth=2, capsize=5, label="chrF++")
+    ax2.set_ylabel("chrF / chrF++" if "val_chrf_pp" in means else "chrF Score", color=color2, fontsize=12)
     ax2.tick_params(axis="y", labelcolor=color2)
 
     lines1, labels1 = ax.get_legend_handles_labels()
     lines2, labels2 = ax2.get_legend_handles_labels()
     ax.legend(lines1 + lines2, labels1 + labels2, loc="lower right", fontsize=10)
     ax.set_title(
-        f"Translation Quality vs Training Data Size ({metric_label})",
+        "Translation Quality vs Training Data Size (validation)",
         fontsize=14,
         fontweight="bold",
     )
@@ -131,12 +136,13 @@ def main():
     parser.add_argument("--output-file", type=Path, default=DEFAULT_OUTPUT_FILE)
     args = parser.parse_args()
 
-    sizes, bleus, chrfs, bleu_stds, chrf_stds, metric_label = load_and_group(args.results_file)
+    sizes, means, stds = load_and_group(args.results_file)
+    bleus = means["val_bleu"]
     gains = compute_marginal_gains(sizes, bleus)
     optimal_idx, best_bleu = find_optimal(sizes, bleus)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
-    plot_quality(ax1, sizes, bleus, chrfs, bleu_stds, chrf_stds, optimal_idx, best_bleu, metric_label)
+    plot_quality(ax1, sizes, means, stds, optimal_idx, best_bleu)
     plot_marginal(ax2, sizes, gains)
 
     plt.tight_layout()

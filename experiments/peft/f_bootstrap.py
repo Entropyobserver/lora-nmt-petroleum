@@ -41,8 +41,8 @@ from scripts.evaluation.terminology_metrics import (
 )
 
 
-BOOTSTRAP_METRICS = ("sentence_chrf", *DOMAIN_METRICS)
-PAIRED_METRICS = ("chrf", *DOMAIN_METRICS)
+BOOTSTRAP_METRICS = ("sentence_chrf", "sentence_chrf_pp", *DOMAIN_METRICS)
+PAIRED_METRICS = ("chrf", "chrf_pp", *DOMAIN_METRICS)
 DEFAULT_DRAWS = 1000
 DEFAULT_SEED = 2026
 
@@ -118,10 +118,14 @@ def check_alignment(rows_a: List[Dict], rows_b: List[Dict], label: str):
 
 
 def prepare_prediction_rows(rows: List[Dict], term_pairs, target_to_sources, scoring) -> List[Dict]:
+    from sacrebleu.metrics import CHRF
+
+    chrf_pp = CHRF(word_order=2)
     prepared = []
     for row in rows:
         item = dict(row)
         item["_sentence_chrf"] = sentence_chrf(row["prediction"], row["reference"])
+        item["_sentence_chrf_pp"] = chrf_pp.sentence_score(row["prediction"], [row["reference"]]).score
         item["_term_metrics"] = terminology_metrics_single(
             row["source"], row["prediction"], term_pairs, target_to_sources, scoring=scoring
         )
@@ -135,13 +139,16 @@ def aggregate_rows(rows: List[Dict], indices: np.ndarray | None = None) -> Dict[
     if not selected:
         return {metric: 0.0 for metric in BOOTSTRAP_METRICS}
 
-    sentence_chrf_score = float(np.mean([row["_sentence_chrf"] for row in selected]))
+    sentence_scores = {
+        key: float(np.mean([row["_" + key] for row in selected]))
+        for key in ("sentence_chrf", "sentence_chrf_pp")
+    }
     scores, _ = pooled_terms([row["_term_metrics"] for row in selected])
     numbers_required = sum(row["_numbers"]["numbers_required"] for row in selected)
     numbers_preserved = sum(row["_numbers"]["numbers_preserved"] for row in selected)
 
     return {
-        "sentence_chrf": sentence_chrf_score,
+        **sentence_scores,
         **scores,
         "number_preservation": numbers_preserved / numbers_required if numbers_required else 0.0,
     }
@@ -264,19 +271,21 @@ def dominance_gap_tests(df, load_predictions, test_name, n_bootstrap, rng):
         if observed_table.empty:
             continue
 
-        # Step 2: Resample seeds, then sentences, in the original metric order.
-        for metric in BOOTSTRAP_METRICS:
-            observed = mean_effect(observed_table, metric)
-            draws = []
+        # Step 2: Share the chrF draws with chrF++ without shifting the legacy RNG stream.
+        draws_by_metric = {key: [] for key in BOOTSTRAP_METRICS}
+        for metric in ("sentence_chrf", *DOMAIN_METRICS):
             for _ in range(n_bootstrap):
                 sample = rng.choice(seeds, size=len(seeds), replace=True)
                 table = grid_scores(grid, sample, rng)
-                if not table.empty:
-                    draws.append(mean_effect(table, metric))
+                draws_by_metric[metric].append(mean_effect(table, metric))
+                if metric == "sentence_chrf":
+                    draws_by_metric["sentence_chrf_pp"].append(mean_effect(table, "sentence_chrf_pp"))
+
+        # Step 3: Report each contrast and its percentile interval.
+        for metric, draws in draws_by_metric.items():
             if not draws:
                 continue
-
-            # Step 3: Report each contrast and its percentile interval.
+            observed = mean_effect(observed_table, metric)
             intervals = {key: np.percentile([draw[key] for draw in draws], [2.5, 97.5])
                          for key in observed}
             capacity_low, capacity_high = intervals["capacity_effect"]
@@ -331,12 +340,12 @@ def bootstrap_results(df, best, root, test, terms, scoring, n_bootstrap, rng):
 
 
 # Paired protocol. The functions above preserve the archived sentence metric and RNG order.
-def sentence_counts(rows, terms, index, scoring, chrf, comet=None):
+def sentence_counts(rows, terms, index, scoring, chrf_pp, comet=None):
     """Pool sufficient statistics, not averages of sentence scores."""
     predictions = [row["prediction"].strip() for row in rows]
     references = [row["reference"].strip() for row in rows]
-    # SacreBLEU computes the same six character orders as Evaluate's corpus chrF.
-    counts = chrf._extract_corpus_statistics(predictions, [references])
+    # One reference per sentence: the first six orders are shared, then two word orders.
+    counts = chrf_pp._extract_corpus_statistics(predictions, [references])
     data = []
     for row, chars in zip(rows, counts, strict=True):
         source, pred = row["source"], row["prediction"]
@@ -350,11 +359,14 @@ def sentence_counts(rows, terms, index, scoring, chrf, comet=None):
     return np.asarray(data, dtype=float)
 
 
-def corpus_metrics(counts, chrf):
+def corpus_metrics(counts, chrf, chrf_pp):
     scores = term_scores(*counts[:4])
     scores["number_preservation"] = counts[4] / counts[5] if counts[5] else 0.0
-    end = 6 + chrf.char_order * 3  # matches, prediction length and reference length per order
-    scores["chrf"] = chrf._compute_score_from_stats(counts[6:end].tolist()).score
+    # Each n-gram order has three counts. COMET, if present, follows both word orders.
+    char_end = 6 + 3 * chrf.char_order
+    end = char_end + 3 * chrf_pp.word_order
+    scores["chrf"] = chrf._compute_score_from_stats(counts[6:char_end].tolist()).score
+    scores["chrf_pp"] = chrf_pp._compute_score_from_stats(counts[6:end].tolist()).score
     values = [scores[key] for key in PAIRED_METRICS]
     if len(counts) > end:
         values.append(counts[-2] / counts[-1])
@@ -373,10 +385,10 @@ def document_counts(rows, counts, documents):
     return pooled
 
 
-def paired_draws(counts, n_bootstrap, rng, chrf):
+def paired_draws(counts, n_bootstrap, rng, chrf, chrf_pp):
     """Rows are seeds, columns are shared sentences. Row zero is the observed mean."""
     n_seeds, n_items, _ = counts.shape
-    observed = np.array([corpus_metrics(cell.sum(axis=0), chrf) for cell in counts])
+    observed = np.array([corpus_metrics(cell.sum(axis=0), chrf, chrf_pp) for cell in counts])
     draws = [observed.mean(axis=0)]
     # Batch the same sentence multiplicities across all seeds to limit memory use.
     for start in range(0, n_bootstrap, 64):
@@ -386,7 +398,7 @@ def paired_draws(counts, n_bootstrap, rng, chrf):
         weights = np.array([np.bincount(ids, minlength=n_items) for ids in indices], dtype=float)
         totals = weights @ counts
         for i, selected in enumerate(seeds):
-            scores = [corpus_metrics(totals[s, i], chrf) for s in selected]
+            scores = [corpus_metrics(totals[s, i], chrf, chrf_pp) for s in selected]
             draws.append(np.mean(scores, axis=0))
     return observed, np.asarray(draws)
 
@@ -416,9 +428,12 @@ def paired_grid(df, best, root, terms, metrics, common, reference, documents, co
     from sacrebleu.metrics import CHRF
 
     chrf = CHRF(word_order=0)
+    chrf_pp = CHRF(word_order=2)
     index = build_target_index(terms)
     test = common["test"]
-    columns = [f"{test}_{metric}" for metric in metrics]
+    # Old Step E tables have no chrF++ column. Recompute it from saved translations.
+    stored = [i for i, key in enumerate(metrics) if key != "chrf_pp" or f"{test}_chrf_pp" in df]
+    columns = [f"{test}_{metrics[i]}" for i in stored]
     winners, cells = {}, {}
 
     for (method, config), group in df.groupby(["method", "config_id"]):
@@ -440,18 +455,18 @@ def paired_grid(df, best, root, terms, metrics, common, reference, documents, co
                     raise ValueError(f"Run Step D with --all-seeds and repeat Step E: {path}")
                 check_prediction(path, score)
                 sentence_scores = score["sentence_scores"]
-            values = sentence_counts(rows, terms, index, common["scoring"], chrf, sentence_scores)
+            values = sentence_counts(rows, terms, index, common["scoring"], chrf_pp, sentence_scores)
             if documents is not None:
                 values = document_counts(rows, values, documents)
             counts.append(values)
 
         # Step 2: Reset the RNG per cell and verify the observed scores against Step E.
         rng = np.random.default_rng(common["bootstrap_seed"])
-        observed, draws = paired_draws(np.stack(counts), common["n_bootstrap"], rng, chrf)
+        observed, draws = paired_draws(np.stack(counts), common["n_bootstrap"], rng, chrf, chrf_pp)
         if not set(columns).issubset(group):
             raise ValueError("Missing scores. Repeat Step E after Step D.")
         recorded = group[columns]
-        if not np.allclose(observed, recorded.to_numpy(dtype=float), rtol=0, atol=1e-6):
+        if not np.allclose(observed[:, stored], recorded.to_numpy(dtype=float), rtol=0, atol=1e-6):
             raise ValueError(f"Predictions disagree with Step E: {method}/{config}/{test}")
         cell = group.iloc[0]
         cells.setdefault(method, {})[cell.capacity_level, cell.magnitude_level] = draws

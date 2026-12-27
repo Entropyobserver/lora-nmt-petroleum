@@ -70,6 +70,10 @@ def write_json(path: Path, data, *, mode="w", **options) -> None:
 
 def save_run_table(results, output_dir: Path, name="results", *, columns=None) -> pd.DataFrame:
     """Save every row, but use only successful runs for statistics."""
+    # Keep the original CSV header when reviewing an older grid.
+    if columns and "val_chrf" in columns and any("val_chrf_pp" in row for row in results):
+        columns = list(columns)
+        columns.insert(columns.index("val_chrf") + 1, "val_chrf_pp")
     df = pd.DataFrame(results, columns=columns)
     df.to_csv(output_dir / f"{name}.csv", index=False)
     write_json(output_dir / f"{name}.json", results)
@@ -77,6 +81,14 @@ def save_run_table(results, output_dir: Path, name="results", *, columns=None) -
     if "failed" in df:
         return df.loc[~df["failed"].isin([True])]
     return df
+
+
+def add_chrf_pp_summary(summary, groups, column):
+    """Never average just the available seeds in a partially archived group."""
+    scores = groups[column].agg(["mean", "std", "count"])
+    complete = scores["count"] == groups.size()
+    summary[f"{column}_mean"] = scores["mean"].where(complete)
+    summary[f"{column}_std"] = scores["std"].where(complete)
 
 
 # LoRA experiments 1 and 2: grid jobs and summaries.
@@ -229,7 +241,8 @@ def check_phase_costs(folder, saved, settings, sizes):
                     val_bleu=saved["val_bleu"], val_chrf=saved["val_chrf"])
     if "train_validation_seconds" in saved:
         expected["train_validation_seconds"] = saved["train_validation_seconds"]
-    if saved["seed"] != settings["seed"] or any(costs.get(k) != v for k, v in expected.items()):
+    if (saved["seed"] != settings["seed"] or costs.get("val_chrf_pp") != saved.get("val_chrf_pp")
+            or any(costs.get(k) != v for k, v in expected.items())):
         raise ValueError(f"Training settings, costs and scores disagree: {folder}")
 
     # Step 2: Match test scores and split size without scoring translations again.
@@ -238,6 +251,7 @@ def check_phase_costs(folder, saved, settings, sizes):
     if (scores["status"] != "completed" or scores["seed"] != saved["seed"]
             or scores["sample_count"] != test or scores["test_bleu"] != saved["test_bleu"]
             or scores["test_chrf"] != saved["test_chrf"]
+            or scores.get("test_chrf_pp") != saved.get("test_chrf_pp")
             or scores["use_comet"] != (saved.get("test_comet") is not None)
             or scores.get("test_comet") != saved.get("test_comet")):
         raise ValueError(f"Test costs and scores disagree: {folder}")

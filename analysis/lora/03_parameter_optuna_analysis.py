@@ -214,6 +214,8 @@ def analyze_csv(input_file, output_dir):
     print(f"BLEU range: [{df['bleu'].min():.4f}, {df['bleu'].max():.4f}]")
     if not df["chrf"].isna().all():
         print(f"chrF range: [{df['chrf'].min():.4f}, {df['chrf'].max():.4f}]")
+    if "chrf_pp" in df and df["chrf_pp"].notna().any():
+        print(f"chrF++ range: [{df['chrf_pp'].min():.4f}, {df['chrf_pp'].max():.4f}]")
     print("Parameter importances:")
     for param, importance in importances.items():
         print(f"  {param}: {importance:.4f}")
@@ -224,6 +226,8 @@ def analyze_csv(input_file, output_dir):
     print(f"  BLEU={best['bleu']:.4f}")
     if not pd.isna(best["chrf"]):
         print(f"  chrF={best['chrf']:.4f}")
+    if pd.notna(best.get("chrf_pp")):
+        print(f"  chrF++={best['chrf_pp']:.4f}")
 
 
 def main():

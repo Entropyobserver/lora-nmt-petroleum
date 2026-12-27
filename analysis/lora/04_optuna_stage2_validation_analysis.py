@@ -8,7 +8,7 @@ import pandas as pd
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.evaluation.base_evaluator import check_scores
-from scripts.experiment import run_root
+from scripts.experiment import add_chrf_pp_summary, run_root
 
 OUTPUTS = run_root()
 DEFAULT_RESULTS_FILE = OUTPUTS / "exp4_optuna_stage2" / "results.csv"
@@ -26,18 +26,17 @@ def summarize(results_file):
     if pooled.any():
         print("Repeated configurations detected; pooling runs by hyperparameters.")
     run_col = "run_id" if "run_id" in df.columns else "run"
-    summary = (
-        groups.agg(
-            config_id=("config_id", "min"),
-            val_bleu_mean=("val_bleu", "mean"),
-            val_bleu_std=("val_bleu", "std"),
-            val_chrf_mean=("val_chrf", "mean"),
-            val_loss_mean=("val_loss", "mean"),
-            runs=(run_col, "count"),
-        )
-        .reset_index()
-        .sort_values("val_bleu_mean", ascending=False)
+    summary = groups.agg(
+        config_id=("config_id", "min"),
+        val_bleu_mean=("val_bleu", "mean"),
+        val_bleu_std=("val_bleu", "std"),
+        val_chrf_mean=("val_chrf", "mean"),
+        val_loss_mean=("val_loss", "mean"),
+        runs=(run_col, "count"),
     )
+    if "val_chrf_pp" in df:
+        add_chrf_pp_summary(summary, groups, "val_chrf_pp")
+    summary = summary.reset_index().sort_values("val_bleu_mean", ascending=False)
     summary.attrs["pooled"] = set(pooled[pooled].index)
     return df, summary
 

@@ -43,6 +43,14 @@ class PlotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plots.validate(self.sixth, comparison=True)
 
+    def test_both_chrf_panels_use_their_own_scores(self):
+        fig = plots.plot_comparison(self.sixth.assign(test_chrf_pp=74), False)
+        self.addCleanup(plots.plt.close, fig)
+        self.assertEqual(len(fig.axes), 6)
+        for ax, title, score in zip(fig.axes[1:3], ("Test chrF", "Test chrF++"), (78, 74)):
+            self.assertEqual(ax.get_title(loc="left"), title)
+            self.assertEqual(list(ax.lines[0].get_ydata()), [score, score])
+
     def test_peak_and_missing_memory(self):
         fig = plots.plot_comparison(self.sixth, False)
         self.addCleanup(plots.plt.close, fig)
