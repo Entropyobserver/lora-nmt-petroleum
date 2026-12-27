@@ -46,6 +46,48 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(sum("Training + validation: 5.00 s" in m for m in messages), training)
         self.assertEqual(sum("Test evaluation" in m for m in messages), evaluation)
 
+    def test_gpu_smoke_requires_one_l40s(self):
+        from ci.check import check_gpu
+
+        with self.assertRaisesRegex(RuntimeError, "one visible L40S"):
+            check_gpu("lora", self.cfg)
+        with patch("torch.cuda.is_available", return_value=True), \
+                patch("torch.cuda.device_count", return_value=1), \
+                patch("torch.cuda.get_device_name", return_value="NVIDIA A100"), \
+                self.assertRaisesRegex(RuntimeError, "Expected L40S"):
+            check_gpu("peft", self.cfg)
+
+    def test_gpu_smoke_checks_updates_without_saving_models(self):
+        from ci.check import smoke_settings, train_smoke
+
+        # Step 1: A skipped update or a CPU optimizer must not pass.
+        weight = Mock(is_cuda=True, requires_grad=True)
+        optimizer = SimpleNamespace(state={weight: {"step": 0}})
+        self.trainer.train.return_value["trainer"] = SimpleNamespace(optimizer=optimizer)
+        del self.cfg["data"]["test"]
+        with patch.object(diagnostic, "get_trainer", return_value=self.trainer):
+            lora = dict(smoke_settings("lora", self.cfg, self.out))
+            self.assertEqual(list(lora), ["lora", "full_ft"])
+            with self.assertRaisesRegex(RuntimeError, "no CUDA optimizer update"):
+                train_smoke(self.cfg, "lora", lora["lora"])
+            optimizer.state[weight]["step"] = 1
+            weight.is_cuda = False
+            with self.assertRaisesRegex(RuntimeError, "no CUDA optimizer update"):
+                train_smoke(self.cfg, "full_ft", lora["full_ft"])
+
+            # Step 2: Check every method against the real configuration and NPD splits.
+            weight.is_cuda = True
+            cfg = registry.read_config()
+            peft = dict(smoke_settings("peft", cfg, self.out))
+            self.assertEqual(list(peft), list(registry.ALL_METHODS))
+            for method, settings in peft.items():
+                train_smoke(cfg, method, settings)
+                self.assertTrue(Path(settings["output_dir"]).is_relative_to(self.out))
+                self.assertFalse(settings["save_final_model"])
+                self.assertEqual(settings["save_strategy"], "no")
+                self.assertEqual(settings["warmup_steps"], 0)
+                self.assertTrue(settings["fp16"])
+
     def test_experiment_overrides_stay_local(self):
         candidate = dict(r=8, alpha=64, dropout=.2)
         grid_cfg = grid.build_train_config(self.cfg, **candidate, config_output_dir=self.out)

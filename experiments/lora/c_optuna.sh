@@ -2,7 +2,7 @@
 #SBATCH -A uppmax2026-1-123
 #SBATCH -M pelle
 #SBATCH -p gpu
-#SBATCH --gres=gpu:1
+#SBATCH --gres=gpu:l40s:1
 #SBATCH -t 48:00:00
 #SBATCH -J optuna_en_no
 #SBATCH -o ../mt_oil_no_runs/slurm_logs/optuna_en_no_%j.out

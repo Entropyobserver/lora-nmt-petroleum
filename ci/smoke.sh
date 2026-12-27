@@ -27,7 +27,7 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return 0
 fi
 
-# Step 2: Run offline CPU checks only when launched directly.
+# Step 2: Keep both checks offline. Only --gpu loads real weights for training.
 if [[ $# -eq 0 ]]; then
     set -- lora
 fi
@@ -35,6 +35,9 @@ export OMP_NUM_THREADS=1
 export HF_HUB_OFFLINE=1
 export HF_DATASETS_OFFLINE=1
 export HF_EVALUATE_OFFLINE=1
+if [[ "$1" == "--gpu" ]]; then
+    exec python -u -B ci/check.py "$@"
+fi
 python -B ci/check.py --offline "$@"
 
 # Step 3: Tiny synthetic models do not use the real Pelle snapshots.

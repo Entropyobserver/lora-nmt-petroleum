@@ -26,7 +26,7 @@ python ci/pelle.py --check
 
 The package comes from the current commit. Uncommitted edits are excluded.
 It includes experiment scripts, analysis code, the shared configuration,
-the environment spec, CPU checks and the three configured NPD JSON splits.
+the environment spec, CPU and GPU checks and the three configured NPD JSON splits.
 The local Equinor corpus, glossary and archived jobs are excluded. The PEFT
 protocol checks use the job registry and synthetic baseline data.
 
@@ -163,8 +163,33 @@ offline before LoRA final evaluation or PEFT Step D.
 The launchers and checks use the same local checkpoints. Look under
 `hf_cache/` and `hf_cache/hub/` for a complete main revision, or one
 unambiguous complete alternative. Never mix revisions. The check verifies
-nonempty weight files or all listed shards, not the contents of the weights
-or GPU compatibility. The selected path is printed in the job log.
+nonempty weight files or all listed shards. It does not test CUDA.
+
+### GPU training check
+
+Run these separately from the CPU checks, from the project root. The Slurm
+options override the CPU defaults of `ci/smoke.sh`. All experiment launchers
+already request one L40S. GitHub Actions checks the launchers and test logic,
+but only Pelle runs the real GPU checks.
+
+```bash
+sbatch -M pelle -p gpu --gres=gpu:l40s:1 -t 00:30:00 -J gpu-lora ci/smoke.sh --gpu lora
+sbatch -M pelle -p gpu --gres=gpu:l40s:1 -t 00:30:00 -J gpu-peft ci/smoke.sh --gpu peft
+```
+
+Look for `Pelle GPU smoke test passed: lora` or `peft` in
+`../mt_oil_no_runs/slurm_logs/check-<jobid>.log` and a Slurm state of
+`COMPLETED`. If a job fails, inspect the first exception before starting a grid.
+
+Both use cached NLLB-600M and real NPD training and validation pairs. LoRA
+checks the Experiment 6 adapter and FP32 full fine-tuning. PEFT checks one
+configuration per method: LoRA, Prefix, IA3, BitFit and Adapter. Each runs
+four scheduled steps without warmup, requires an actual CUDA optimizer update
+and scores a validation batch. The checks leave cuDNN settings unchanged.
+Only temporary training directories are used; no checkpoints or `run_01`
+are created. These are not quality measurements or tests of the optional
+M2M100 and OPUS backbones.
+
 Submit GPU jobs manually from that same directory using the main README.
 Keep dependent stages in the same release so that they share outputs.
 Check `git rev-parse HEAD` (or the archive SHA in `REVISION`) before continuing a batch.

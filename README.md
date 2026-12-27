@@ -577,11 +577,11 @@ Under the selected report directory:
 
 ## Reproducibility Notes
 
-- The Slurm scripts are configured for the UPPMAX Pelle cluster and the
-  project path used during this course project.
+- Every LoRA and PEFT experiment launcher requests one NVIDIA L40S on Pelle.
+  Run the [CPU and GPU smoke tests](ci/README.md#check-on-pelle) before training.
 - The launchers source the shared Conda and cache settings in `ci/smoke.sh`.
-  `MT_OIL_STORAGE` changes the environment and cache location, not the data paths. Only a
-  direct launch of the smoke script runs its CPU checks.
+  `MT_OIL_STORAGE` changes the environment and cache location, not the data paths.
+  Sourcing the script never starts a test.
 - Generated outputs, logs, checkpoints, model weights, and caches are excluded
   from Git.
 - Validation and test generation force `nob_Latn` for NLLB or `no` for M2M100.

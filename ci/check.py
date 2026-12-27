@@ -1,4 +1,4 @@
-"""CPU checks for an unpacked Pelle release. No model downloads."""
+"""Release checks and optional offline training on one Pelle L40S."""
 import argparse
 import importlib.metadata
 import json
@@ -66,6 +66,9 @@ def check_jobs(exp):
     for script in [*EXPERIMENTS.rglob("*.sh"), ROOT / "ci" / "smoke.sh"]:
         subprocess.run([bash, "-n", script.relative_to(ROOT).as_posix()], cwd=ROOT, check=True)
         body = script.read_text(encoding="utf-8")
+        if script.is_relative_to(EXPERIMENTS):
+            assert "#SBATCH -p gpu" in body.splitlines(), script
+            assert re.findall(r"^#SBATCH --gres=.*$", body, re.M) == ["#SBATCH --gres=gpu:l40s:1"], script
         for line in body.splitlines():
             if line.startswith(("#SBATCH -o ", "#SBATCH -e ")):
                 assert line.split()[2].startswith("../mt_oil_no_runs/slurm_logs/"), script
@@ -233,18 +236,85 @@ def check_offline(study, comet):
         raise SystemExit("Offline checks failed: " + ", ".join(failed))
 
 
+def smoke_settings(study, cfg, work):
+    """Keep the real batch size, precision and trainable layers for each short run."""
+    from experiments.lora import e_lora_vs_ft as compare
+    from experiments.peft.a_train_peft import make_train_config
+
+    seed = cfg["experiment"]["seeds"][0]
+    if study == "lora":
+        yield "lora", compare.build_train_config(cfg, "lora", seed, work / "lora")
+        yield "full_ft", compare.build_train_config(cfg, "ft", seed, work / "full_ft")
+    else:
+        for method in ALL_METHODS:
+            job = diagnostic_jobs([seed], [method], grids=cfg["methods"])[0]
+            yield method, make_train_config(cfg, work / method, job)
+
+
+def train_smoke(cfg, method, settings):
+    """Run a few optimizer steps, then generate and score a small validation batch."""
+    from experiments.peft.a_train_peft import get_trainer
+    from scripts.data.data_loader import DataManager
+
+    # Step 1: Allow FP16 loss scaling to settle. Skip warmup and all model saves.
+    settings.update(epochs=1, warmup_steps=0, warmup_ratio=0., early_stopping_patience=0,
+                    eval_strategy="no", save_strategy="no", save_final_model=False)
+    batch = settings["batch_size"]
+    size = 4 * batch * settings["gradient_accumulation_steps"]
+    train, val = DataManager(cfg).load_train_val(size, seed=settings["seed"])
+    print(f"Training {method}: {size} pairs, batch={batch}, fp16={settings['fp16']}")
+    runner = get_trainer(method, cfg)
+    result = runner.train(train.to_list(), val.to_list()[:batch], settings)
+
+    # Step 2: Trainer global_step can advance even when AMP skips the optimizer.
+    # Count actual AdamW steps on trainable GPU weights, not just batches seen.
+    optimizer = result["trainer"].optimizer
+    updates = max((int(state["step"]) for p, state in optimizer.state.items()
+                   if p.is_cuda and p.requires_grad and "step" in state), default=0)
+    if updates == 0:
+        raise RuntimeError(f"{method}: no CUDA optimizer update")
+    print(f"OK: {method}, CUDA updates={updates}, validation loss={result['loss']:.4f}")
+
+
+def check_gpu(study, config):
+    import torch
+
+    # Step 1: Refuse CPU fallback or a different GPU before opening the checkpoint.
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        raise RuntimeError("GPU smoke test requires exactly one visible L40S")
+    gpu = torch.cuda.get_device_name()
+    print(f"GPU: {gpu}, torch={torch.__version__}, CUDA={torch.version.cuda}, "
+          f"cuDNN={torch.backends.cudnn.version()}, cuDNN SDPA={torch.backends.cuda.cudnn_sdp_enabled()}")
+    if "L40S" not in gpu.upper():
+        raise RuntimeError(f"Expected L40S, found {gpu}")
+    if not os.getenv("MT_OIL_MODEL_CACHE"):
+        raise RuntimeError("Use ci/smoke.sh with the Pelle model cache")
+
+    # Step 2: Use the same NLLB checkpoint as the experiments, outside run_01.
+    cfg = config if study == "lora" else read_config()
+    with tempfile.TemporaryDirectory(prefix="nmt-gpu-") as work:
+        for method, settings in smoke_settings(study, cfg, Path(work)):
+            train_smoke(cfg, method, settings)
+    print(f"Pelle GPU smoke test passed: {study}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--offline", choices=("lora", "peft"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--offline", choices=("lora", "peft"))
+    mode.add_argument("--gpu", choices=("lora", "peft"))
     parser.add_argument("--comet", action="store_true")
     args = parser.parse_args()
     if args.comet and not args.offline:
         parser.error("--comet requires --offline")
     if not __debug__:
         raise RuntimeError("Run checks without Python optimization")
+    config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    if args.gpu:
+        check_gpu(args.gpu, config)
+        sys.exit(0)
     for path in ROOT.rglob("*.py"):
         compile(path.read_bytes(), str(path), "exec")
-    config = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
     check_inputs(config)
     check_jobs(config["experiment"])
     with tempfile.TemporaryDirectory() as work:
