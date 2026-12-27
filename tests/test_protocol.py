@@ -157,6 +157,23 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "external test"):
                 registry.read_config()
 
+    def test_pelle_rejects_npd_before_private_lookup(self):
+        # A previous project can contain both the glossary and copies of NPD.
+        with tempfile.TemporaryDirectory() as work:
+            project = Path(work) / "mt_oil_no"
+            project.mkdir()
+            (project / "REVISION").write_text("a" * 40)
+            shared = registry.read_shared_config()
+            study = shared["peft"]
+            study["equinor_test"] = shared["data"]["val"]
+            for name in ("equinor_test", "glossary"):
+                path = project.parent / "mt_oil_no_peft" / study[name]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture")
+            with patch.object(registry, "ROOT", project), patch.object(registry, "read_shared_config", return_value=shared):
+                with self.assertRaisesRegex(ValueError, "external test"):
+                    registry.read_config()
+
     def test_archived_peft_baseline_and_incomplete_grid(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "zero_shot/seed_42/result.json"
