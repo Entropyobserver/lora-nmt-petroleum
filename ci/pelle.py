@@ -141,12 +141,12 @@ def migrate(sha):
     print("Results unchanged:", results)
 
 
-def deploy(sha, archive, *, peft=False):
+def deploy(sha, archive):
     # One interactive login. The remote shell reads the tar stream from stdin.
-    study = "peft" if peft else "lora"
     command = f"""
 set -eu
 umask 077
+# Step 1: Install the public package only. PEFT checks private files after setup.
 cd {BASE}
 release="$PWD/mt_oil_no"
 results="$PWD/mt_oil_no_runs"
@@ -157,24 +157,6 @@ fi
 command -v sbatch >/dev/null
 test -x conda_envs/mt26/bin/python || {{ echo "Missing conda_envs/mt26" >&2; exit 1; }}
 test -r ~/miniconda3/etc/profile.d/conda.sh
-if [ "{study}" = peft ]; then
-    # Step 1: Use a complete pair from one location. Never mix corpus versions.
-    external=equinor/equinor_full/test.jsonl
-    glossary=term/npd_glossary_cleaned.json
-    private_data=
-    for root in "$PWD/nmt-data" "$PWD/mt_oil_no_peft/data"; do
-        for file in "$root/$external" "$root/$glossary"; do
-            test -f "$file" && test -r "$file" && test -s "$file" || continue 2
-        done
-        private_data="$root"
-        break
-    done
-    if [ -z "$private_data" ]; then
-        echo "Need $external and $glossary together under nmt-data or mt_oil_no_peft/data" >&2
-        exit 1
-    fi
-    echo "PEFT private inputs: $private_data"
-fi
 # Step 2: Slurm opens logs before the job script runs. Never replace existing results.
 for dir in "$results" "$results/lora" "$results/peft" "$results/slurm_logs"; do
     test ! -L "$dir" || exit 1
@@ -202,10 +184,7 @@ def main():
     mode.add_argument("--check", action="store_true", help="Test the HEAD archive locally")
     mode.add_argument("--migrate", action="store_true", help="Switch an idle Pelle archive to a verified Git clone")
     mode.add_argument("--deploy", action="store_true", help="Require green CI and upload HEAD")
-    parser.add_argument("--peft", action="store_true", help="Require private PEFT inputs on Pelle before deployment")
     args = parser.parse_args()
-    if args.peft and not args.deploy:
-        parser.error("--peft requires --deploy")
     sha = git("rev-parse", "HEAD").decode().strip()
     if not re.fullmatch("[0-9a-f]{40}", sha):
         raise SystemExit("Invalid commit ID")
@@ -217,7 +196,7 @@ def main():
     print(f"{label} ({len(archive)} bytes)", flush=True)
     if args.deploy:
         require_success(sha)
-        deploy(sha, archive, peft=args.peft)
+        deploy(sha, archive)
     else:
         with tempfile.TemporaryDirectory() as work:
             with tarfile.open(fileobj=io.BytesIO(archive)) as tar:

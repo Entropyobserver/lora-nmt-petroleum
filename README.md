@@ -49,7 +49,7 @@ mt_oil_no/
 
 ## Data
 
-The processed data is included in this repository.
+The processed NPD splits are included in this repository.
 
 Main configured splits:
 
@@ -66,6 +66,17 @@ data/final_splits_npd_bokmal/train.jsonl
 data/final_splits_npd_bokmal/val.jsonl
 data/final_splits_npd_bokmal/test.jsonl
 ```
+
+For PEFT only, place both private files inside the project on each machine:
+
+```text
+data/equinor/equinor_full/test.jsonl
+data/term/npd_glossary_cleaned.json
+```
+
+PEFT reads only from the project's `data/` directory, including on Pelle.
+These two directories are Git-ignored and not included in the release archive.
+The six LoRA experiments need only the configured NPD splits.
 
 `TranslationDataset` supports both `.json` and `.jsonl` via
 `TranslationDataset.from_file()`.
@@ -569,7 +580,7 @@ Under the selected report directory:
 - The Slurm scripts are configured for the UPPMAX Pelle cluster and the
   project path used during this course project.
 - The launchers source the shared Conda and cache settings in `ci/smoke.sh`.
-  Set `MT_OIL_STORAGE` to override the Pelle storage directory. Only a
+  `MT_OIL_STORAGE` changes the environment and cache location, not the data paths. Only a
   direct launch of the smoke script runs its CPU checks.
 - Generated outputs, logs, checkpoints, model weights, and caches are excluded
   from Git.

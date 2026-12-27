@@ -192,6 +192,8 @@ def job_directory(cfg, job, folder):
         path = ROOT / cfg["paths"]["data_dir"] / name
         if not path.is_file():
             raise FileNotFoundError(path)
+        if not path.stat().st_size:
+            raise ValueError(f"Empty input: {path}")
 
     run_dir = experiment_dir(cfg, folder, shared=True) / job["method"]
     if job["method"] not in ("zero_shot", "full_ft"):

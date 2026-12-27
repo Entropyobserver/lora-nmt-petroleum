@@ -86,8 +86,7 @@ Python 3.10+ and OpenSSH. The deployment uses the public GitHub API and the
 existing Pelle account, project directory and Conda setup from the jobs.
 
 ```powershell
-python ci/pelle.py --deploy         # LoRA only
-python ci/pelle.py --deploy --peft  # Alternative: also require the private PEFT inputs
+python ci/pelle.py --deploy  # Shared code and NPD splits only
 ```
 
 Authenticate in the SSH terminal. The command verifies the exact commit
@@ -96,7 +95,7 @@ It refuses to overwrite an existing checkout, including a symlink.
 Before a later update, check `squeue -u "$USER"` and wait for all jobs
 using this code (including pending jobs) to finish. Keep the existing
 directory as a backup before installing another commit. Do not move
-`mt_oil_no_runs/` or the historical PEFT project.
+`mt_oil_no_runs/`.
 
 ### Code and results
 
@@ -104,6 +103,9 @@ Under the private storage root, the layout after training is:
 
 ```text
 mt_oil_no/                         # code and REVISION (git or archive SHA)
+mt_oil_no/data/final_splits_npd/    # shared NPD splits
+mt_oil_no/data/equinor/             # private PEFT test set
+mt_oil_no/data/term/                # private PEFT glossary
 mt_oil_no_runs/lora/run_01/        # LoRA experiments 1-6
 mt_oil_no_runs/peft/run_01/        # PEFT stages A-F
 mt_oil_no_runs/slurm_logs/         # Slurm output by job ID
@@ -124,17 +126,21 @@ to end in `run_02` before committing and checking the new release.
 
 Both studies use the existing `conda_envs/mt26`. Deployment checks that
 interpreter before extracting anything. It does not update any environment.
-PEFT first checks `nmt-data/` under the private storage root, then the
-existing `mt_oil_no_peft/data/`. One directory must contain **both** files:
+
+### Private PEFT inputs
+
+After setting up a new checkout or archive, put these files directly in the
+project before the PEFT smoke test:
 
 ```text
-equinor/equinor_full/test.jsonl
-term/npd_glossary_cleaned.json
+mt_oil_no/data/equinor/equinor_full/test.jsonl
+mt_oil_no/data/term/npd_glossary_cleaned.json
 ```
 
-The PEFT deployment checks both files before installing the code. PEFT
-reads the pair directly in place. Keep the input directories unchanged.
-The deployment uses the committed package, never local uncommitted edits.
+Neither Git nor the archive delivers these files. PEFT does not search
+other projects or follow links outside `mt_oil_no/data/`. The PEFT smoke
+test checks the contents; a training job stops before creating its run
+directory if either file is missing or empty. LoRA needs neither file.
 
 ## Check on Pelle
 

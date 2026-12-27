@@ -157,21 +157,12 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "external test"):
                 registry.read_config()
 
-    def test_pelle_rejects_npd_before_private_lookup(self):
-        # A previous project can contain both the glossary and copies of NPD.
-        with tempfile.TemporaryDirectory() as work:
-            project = Path(work) / "mt_oil_no"
-            project.mkdir()
-            (project / "REVISION").write_text("a" * 40)
+    def test_peft_inputs_must_stay_in_project_data(self):
+        for section, key in (("data", "train"), ("peft", "equinor_test"), ("peft", "glossary")):
             shared = registry.read_shared_config()
-            study = shared["peft"]
-            study["equinor_test"] = shared["data"]["val"]
-            for name in ("equinor_test", "glossary"):
-                path = project.parent / "mt_oil_no_peft" / study[name]
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("fixture")
-            with patch.object(registry, "ROOT", project), patch.object(registry, "read_shared_config", return_value=shared):
-                with self.assertRaisesRegex(ValueError, "external test"):
+            shared[section][key] = "data/../../another_project/data/file.json"
+            with self.subTest(key=key), patch.object(registry, "read_shared_config", return_value=shared):
+                with self.assertRaisesRegex(ValueError, "project's data/"):
                     registry.read_config()
 
     def test_archived_peft_baseline_and_incomplete_grid(self):
@@ -651,26 +642,29 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(json.loads((root / "config.json").read_text())["release_commit"], "a" * 40)
             self.assertFalse((root / "exp2").exists())
 
-    def test_pelle_private_inputs_use_one_source(self):
+    def test_pelle_peft_requires_project_files_before_starting_a_job(self):
         with tempfile.TemporaryDirectory() as work:
-            base = Path(work)
-            project = base / "mt_oil_no"
+            project = Path(work) / "mt_oil_no"
             project.mkdir()
-            (project / "REVISION").write_text("a" * 40)
+            (project / "REVISION").write_text("git")
             shared = registry.read_shared_config()
-            glossary = Path(shared["peft"]["glossary"]).relative_to("data")
-            test = Path(shared["peft"]["equinor_test"]).relative_to("data")
-            private, old = base / "nmt-data", base / "mt_oil_no_peft/data"
             with patch.object(registry, "ROOT", project), patch.object(registry, "read_shared_config", return_value=shared):
-                for path in (private / test, old / glossary, old / test, private / glossary):
+                cfg = registry.read_config()
+            self.assertEqual(cfg["evaluation"], dict(equinor=shared["peft"]["equinor_test"],
+                                                     glossary=shared["peft"]["glossary"]))
+            job = dict(method="zero_shot", seed=42)
+            with patch.object(training, "ROOT", project), patch.object(training, "experiment_dir") as output:
+                for name in cfg["evaluation"].values():
+                    path = project / name
+                    with self.assertRaises(FileNotFoundError) as error:
+                        training.job_directory(cfg, job, registry.BASELINES)
+                    self.assertEqual(error.exception.args[0], path)
                     path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                    with self.assertRaisesRegex(ValueError, "Empty input"):
+                        training.job_directory(cfg, job, registry.BASELINES)
                     path.write_text("fixture")
-                    inputs = registry.read_config()["evaluation"]
-                    if not (old / test).exists():
-                        self.assertEqual(inputs["equinor"], shared["peft"]["equinor_test"])
-                    else:
-                        source = private if (private / glossary).exists() else old
-                        self.assertEqual(inputs, dict(equinor=str(source / test), glossary=str(source / glossary)))
+                output.assert_not_called()
 
     def test_study_isolation(self):
         with tempfile.TemporaryDirectory() as work:

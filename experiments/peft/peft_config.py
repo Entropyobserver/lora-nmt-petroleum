@@ -57,23 +57,19 @@ def read_config():
     reference = study.get("validation_reference", "decoded")
     if scoring not in SCORING_VERSIONS or reference not in ("raw", "decoded"):
         raise ValueError("Expected scoring legacy/v2 and validation_reference raw/decoded")
-    # Step 2: Check the configured path before Pelle can redirect it to a copy of NPD.
+
+    # Step 2: Use only project data, even on Pelle. Planning needs no private files.
     data = shared["data"]
     root = ROOT / shared["paths"]["data_dir"]
     evaluation = {"equinor": study["equinor_test"], "glossary": study["glossary"]}
+    for name in (*data.values(), *evaluation.values()):
+        if not (root / name).resolve().is_relative_to(ROOT.resolve() / "data"):
+            raise ValueError(f"PEFT inputs must stay under the project's data/ directory: {name}")
+
+    # Step 3: Keep the external test distinct from every NPD split.
     npd = {(root / data[key]).resolve() for key in ("train", "val", "test")}
     if (root / evaluation["equinor"]).resolve() in npd:
         raise ValueError("Equinor is an external test set, not an NPD split")
-
-    # Step 3: Keep private inputs together and check the actual file, including symlinks.
-    if (ROOT / "REVISION").is_file():
-        for folder in ("nmt-data", "mt_oil_no_peft/data"):
-            paths = {k: ROOT.parent / folder / Path(v).relative_to("data") for k, v in evaluation.items()}
-            if all(p.is_file() and p.stat().st_size for p in paths.values()):
-                if paths["equinor"].resolve() in npd:
-                    raise ValueError("Equinor is an external test set, not an NPD split")
-                evaluation = {k: str(p) for k, p in paths.items()}
-                break
     if study["baselines"]["full_ft"]["fp16"] is not False:
         raise ValueError("The full fine-tuning baseline requires FP32")
 
